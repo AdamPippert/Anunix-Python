@@ -10,6 +10,11 @@
 
 extern int gdpy_vm_init_builtins(struct gdpy_vm *vm);
 
+/* Frame pool — recycle frames instead of calloc/free on every call */
+#define FRAME_POOL_CAP 64
+static struct gdpy_frame *frame_pool[FRAME_POOL_CAP];
+static int frame_pool_size = 0;
+
 struct gdpy_vm *gdpy_vm_create(void)
 {
 	struct gdpy_vm *vm = calloc(1, sizeof(*vm));
@@ -48,16 +53,27 @@ struct gdpy_frame *gdpy_frame_new(struct gdpy_vm *vm,
 				  struct gdpy_obj *globals,
 				  struct gdpy_obj *locals)
 {
-	struct gdpy_frame *f = calloc(1, sizeof(*f));
-	if (!f)
-		return NULL;
+	struct gdpy_frame *f;
+	if (frame_pool_size > 0) {
+		f = frame_pool[--frame_pool_size];
+		/* fastlocals/cells/pending_kwnames are already NULLed by free */
+		f->ncells      = 0;
+		f->block_depth = 0;
+		f->sp          = 0;
+		f->exc.active  = false;
+		f->exc.type    = NULL;
+		f->exc.value   = NULL;
+	} else {
+		f = calloc(1, sizeof(*f));
+		if (!f)
+			return NULL;
+	}
 	f->back     = vm->frame;
 	f->code     = code;
 	f->pc       = code->code;
 	f->globals  = globals;
 	f->locals   = locals;
 	f->builtins = vm->builtins;
-	f->sp       = 0;
 	f->depth    = vm->frame ? vm->frame->depth + 1 : 0;
 	return f;
 }
@@ -69,12 +85,24 @@ void gdpy_frame_free(struct gdpy_frame *frame)
 	/* Drain remaining stack values */
 	while (frame->sp > 0)
 		GDPY_DECREF(frame->stack[--frame->sp]);
-	/* Release fast locals */
-	for (int i = 0; i < GDPY_MAX_LOCALS; i++)
+	/* Release and null fast locals (null enables safe pool recycling) */
+	for (int i = 0; i < GDPY_MAX_LOCALS; i++) {
 		GDPY_DECREF(frame->fastlocals[i]);
-	/* Release cells */
-	for (int i = 0; i < frame->ncells; i++)
+		frame->fastlocals[i] = NULL;
+	}
+	/* Release and null cells */
+	for (int i = 0; i < frame->ncells; i++) {
 		GDPY_DECREF(frame->cells[i]);
+		frame->cells[i] = NULL;
+	}
+	/* Release pending kwnames */
+	GDPY_DECREF(frame->pending_kwnames);
+	frame->pending_kwnames = NULL;
+
+	if (frame_pool_size < FRAME_POOL_CAP) {
+		frame_pool[frame_pool_size++] = frame;
+		return;
+	}
 	free(frame);
 }
 
