@@ -73,6 +73,13 @@ struct gdpy_frame *gdpy_frame_new(struct gdpy_vm *vm,
 	}
 	if (!code->name_objs && code->nnames > 0)
 		gdpy_code_intern_names(code);
+	/* For module-level code (no locals dict), clear name-cache slots so
+	 * stale borrowed refs from the pool's previous user don't mislead LOAD_NAME. */
+	if (!locals && code->nnames > 0) {
+		int n = code->nnames < GDPY_MAX_LOCALS ? code->nnames : GDPY_MAX_LOCALS;
+		for (int i = 0; i < n; i++)
+			f->fastlocals[i] = NULL;
+	}
 	f->back     = vm->frame;
 	f->code     = code;
 	f->pc       = code->code;

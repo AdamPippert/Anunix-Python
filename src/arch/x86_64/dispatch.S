@@ -626,29 +626,75 @@ SYM(gdpy_step_x86_64):
 	jmp	.Ldispatch
 
 /* ==================================================================
- * LOAD_NAME (0x05) — inline fast path: direct dict lookup using pre-interned
- * name_objs.  Falls back to C gdpy_op_load_name for slow paths (no name_objs,
- * name not found).  %r13 holds the key across dict_get calls (callee-saved).
+ * LOAD_NAME (0x05) — two-level fast path:
+ *   Level 1 (module code, locals==NULL): use fastlocals[arg] as a borrowed-
+ *     ref name cache.  After first dict lookup, subsequent LOADs are pure
+ *     array reads + INCREF — no hash table probe at all.
+ *   Level 2 (function code, locals!=NULL): inline dict lookup via name_objs.
+ *   Slow path: fall back to C gdpy_op_load_name for errors / no name_objs.
+ * %r13 holds the key across dict_get calls (callee-saved).
  * ================================================================== */
 .Lop_load_name:
 	movl	1(%r14), %r15d			/* r15 = arg */
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 
-	movq	FRAME_CODE(%r12), %rcx
-	movq	CODE_NAME_OBJS(%rcx), %rcx	/* code->name_objs */
-	testq	%rcx, %rcx
-	jz	.Lload_name_slow		/* no name_objs → C slow path */
-	movq	(%rcx,%r15,8), %r13		/* r13 = key = name_objs[arg] */
-
 	movq	FRAME_LOCALS(%r12), %rdi
 	testq	%rdi, %rdi
-	jz	.Lload_name_try_globals
+	jnz	.Lload_name_has_locals		/* function scope: use dict */
+
+	/* Module code (locals==NULL): check fastlocals name-cache first. */
+	movq	FRAME_FASTLOCALS(%r12,%r15,8), %rax
+	testq	%rax, %rax
+	jz	.Lload_name_cache_miss		/* cache cold — do dict lookup */
+
+	/* Cache hit: borrow→owned INCREF, push, done. */
+	incl	OBJ_REFCOUNT(%rax)
+	movl	FRAME_SP(%r12), %ecx
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+
+.Lload_name_cache_miss:
+	movq	FRAME_CODE(%r12), %rcx
+	movq	CODE_NAME_OBJS(%rcx), %rcx
+	testq	%rcx, %rcx
+	jz	.Lload_name_slow
+	movq	(%rcx,%r15,8), %r13		/* r13 = key */
+	movq	FRAME_GLOBALS(%r12), %rdi
+	movq	%r13, %rsi
+	call	SYM(gdpy_dict_get)
+	testq	%rax, %rax
+	jz	.Lload_name_try_builtins
+	movq	%rax, FRAME_FASTLOCALS(%r12,%r15,8)	/* populate cache (borrowed) */
+	/* Stack gets the dict_get owned ref — no extra INCREF needed. */
+	movl	FRAME_SP(%r12), %ecx
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+.Lload_name_try_builtins:
+	movq	FRAME_BUILTINS(%r12), %rdi
+	movq	%r13, %rsi
+	call	SYM(gdpy_dict_get)
+	testq	%rax, %rax
+	jz	.Lload_name_slow
+	/* Don't cache builtins — they shadow module names and could change. */
+	movl	FRAME_SP(%r12), %ecx
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+
+.Lload_name_has_locals:
+	/* Function scope: inline dict lookup via name_objs (no cache). */
+	movq	FRAME_CODE(%r12), %rcx
+	movq	CODE_NAME_OBJS(%rcx), %rcx
+	testq	%rcx, %rcx
+	jz	.Lload_name_slow
+	movq	(%rcx,%r15,8), %r13
 	movq	%r13, %rsi
 	call	SYM(gdpy_dict_get)
 	testq	%rax, %rax
 	jnz	.Lload_name_push
-.Lload_name_try_globals:
 	movq	FRAME_GLOBALS(%r12), %rdi
 	movq	%r13, %rsi
 	call	SYM(gdpy_dict_get)
@@ -658,7 +704,7 @@ SYM(gdpy_step_x86_64):
 	movq	%r13, %rsi
 	call	SYM(gdpy_dict_get)
 	testq	%rax, %rax
-	jz	.Lload_name_slow		/* not found → NameError via C */
+	jz	.Lload_name_slow
 .Lload_name_push:
 	movl	FRAME_SP(%r12), %ecx
 	movq	%rax, FRAME_STACK(%r12,%rcx,8)
@@ -675,7 +721,8 @@ SYM(gdpy_step_x86_64):
 
 /* ==================================================================
  * STORE_NAME (0x06) — inline fast path: pop TOS, call gdpy_dict_set with
- * pre-interned key, DECREF value.  Falls back to C for slow paths.
+ * pre-interned key, update name cache for module code, DECREF value.
+ * Save area [subq $16]: [0]=arg (uint32), [8]=value ptr.
  * ================================================================== */
 .Lop_store_name:
 	movl	1(%r14), %r15d			/* r15 = arg */
@@ -685,14 +732,18 @@ SYM(gdpy_step_x86_64):
 	movq	FRAME_CODE(%r12), %rcx
 	movq	CODE_NAME_OBJS(%rcx), %rcx	/* code->name_objs */
 	testq	%rcx, %rcx
-	jz	.Lstore_name_slow		/* no name_objs → C slow path */
-	movq	(%rcx,%r15,8), %r13		/* r13 = key */
+	jz	.Lstore_name_slow
+	movq	(%rcx,%r15,8), %r13		/* r13 = key (callee-saved) */
 
 	/* Pop value from eval stack. */
 	movl	FRAME_SP(%r12), %eax
 	decl	%eax
 	movl	%eax, FRAME_SP(%r12)
-	movq	FRAME_STACK(%r12,%rax,8), %r15	/* r15 = value (reuse reg) */
+	/* Save arg and value across dict_set call. */
+	subq	$16, %rsp
+	movl	%r15d, (%rsp)			/* [0] = arg (32-bit) */
+	movq	FRAME_STACK(%r12,%rax,8), %r15	/* r15 = value */
+	movq	%r15, 8(%rsp)			/* [8] = value ptr */
 
 	movq	FRAME_LOCALS(%r12), %rdi
 	testq	%rdi, %rdi
@@ -703,7 +754,21 @@ SYM(gdpy_step_x86_64):
 	movq	%r15, %rdx			/* value */
 	call	SYM(gdpy_dict_set)
 
-	/* DECREF value (r15 callee-saved, preserved across call). */
+	/* Update name cache for module code (locals==NULL). */
+	movq	FRAME_LOCALS(%r12), %rcx
+	testq	%rcx, %rcx
+	jnz	.Lstore_name_no_cache
+	movl	(%rsp), %eax			/* restore arg */
+	movq	8(%rsp), %r15			/* restore value */
+	movq	%r15, FRAME_FASTLOCALS(%r12,%rax,8)	/* update borrowed cache */
+	jmp	.Lstore_name_decref
+
+.Lstore_name_no_cache:
+	movq	8(%rsp), %r15			/* restore value */
+
+.Lstore_name_decref:
+	addq	$16, %rsp
+	/* DECREF value (r15 callee-saved). */
 	subl	$1, OBJ_REFCOUNT(%r15)
 	jnz	.Ldispatch
 	movq	%r15, %rdi
