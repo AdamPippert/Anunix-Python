@@ -130,35 +130,12 @@ SYM(gdpy_step_x86_64):
  * for terminal results: STEP_RETURN, STEP_HALT, STEP_EXCEPTION, STEP_YIELD.
  */
 .Ldispatch:
-	/* Fetch opcode byte (zero-extended to 64-bit for SIB addressing). */
-	movzbq	(%r14), %r15		/* opcode */
-
-	/*
-	 * The gradient-descent ordered CMP chain.
-	 */
-	cmpb	$OP_LOAD_FAST,    %r15b
-	je	.Lop_load_fast
-	cmpb	$OP_STORE_FAST,   %r15b
-	je	.Lop_store_fast
-	cmpb	$OP_LOAD_CONST,   %r15b
-	je	.Lop_load_const
-	cmpb	$OP_BINARY_ADD,   %r15b
-	je	.Lop_binary_add
-	cmpb	$OP_COMPARE_LT,   %r15b
-	je	.Lop_compare_lt
-	cmpb	$OP_POP_JUMP_IF_FALSE, %r15b
-	je	.Lop_pop_jump_if_false
-	cmpb	$OP_POP_TOP,      %r15b
-	je	.Lop_pop_top
-	cmpb	$OP_RETURN_VALUE, %r15b
-	je	.Lop_return_value
-	cmpb	$OP_BINARY_SUB,   %r15b
-	je	.Lop_binary_sub
-	cmpb	$OP_COMPARE_LE,   %r15b
-	je	.Lop_compare_le
-	cmpb	$OP_HALT,         %r15b
-	je	.Lhalt
-	jmp	.Lcold_fallback		/* unrecognized opcode → C handles it */
+	/* Fetch opcode byte; index jump table (256 × 4-byte relative offsets). */
+	movzbq	(%r14), %r15
+	leaq	.Ljump_table(%rip), %rax
+	movslq	(%rax,%r15,4), %rcx
+	addq	%rax, %rcx
+	jmpq	*%rcx
 
 /* ==================================================================
  * BINARY_ADD (0x10) — pop a, b (both INT); push a+b.
@@ -608,3 +585,61 @@ SYM(gdpy_step_x86_64):
 #ifndef __APPLE__
 	.size	gdpy_step_x86_64, .-gdpy_step_x86_64
 #endif
+
+/*
+ * Jump table: 256 × 4-byte signed offsets relative to .Ljump_table base.
+ * PIC-safe — assembler resolves differences within the same section at
+ * assembly time; no dynamic relocations needed.
+ */
+	.p2align 3
+.Ljump_table:
+	/* 0x00–0x0f */
+	.long	.Lop_load_fast          - .Ljump_table	/* 0x00 LOAD_FAST */
+	.long	.Lop_store_fast         - .Ljump_table	/* 0x01 STORE_FAST */
+	.long	.Lop_load_const         - .Ljump_table	/* 0x02 LOAD_CONST */
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x03 LOAD_GLOBAL */
+	.rept	12
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x04–0x0f */
+	.endr
+	/* 0x10–0x1f */
+	.long	.Lop_binary_add         - .Ljump_table	/* 0x10 BINARY_ADD */
+	.long	.Lop_binary_sub         - .Ljump_table	/* 0x11 BINARY_SUB */
+	.rept	14
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x12–0x1f */
+	.endr
+	/* 0x20–0x2f */
+	.rept	2
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x20–0x21 */
+	.endr
+	.long	.Lop_compare_lt         - .Ljump_table	/* 0x22 COMPARE_LT */
+	.long	.Lop_compare_le         - .Ljump_table	/* 0x23 COMPARE_LE */
+	.rept	12
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x24–0x2f */
+	.endr
+	/* 0x30–0x3f */
+	.rept	3
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x30–0x32 */
+	.endr
+	.long	.Lop_pop_jump_if_false  - .Ljump_table	/* 0x33 POP_JUMP_IF_FALSE */
+	.rept	12
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x34–0x3f */
+	.endr
+	/* 0x40–0x4f */
+	.long	.Lop_pop_top            - .Ljump_table	/* 0x40 POP_TOP */
+	.rept	15
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x41–0x4f */
+	.endr
+	/* 0x50–0x5f */
+	.rept	3
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x50–0x52 */
+	.endr
+	.long	.Lop_return_value       - .Ljump_table	/* 0x53 RETURN_VALUE */
+	.rept	12
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x54–0x5f */
+	.endr
+	/* 0x60–0xfe: all cold */
+	.rept	159
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x60–0xfe */
+	.endr
+	/* 0xff */
+	.long	.Lhalt                  - .Ljump_table	/* 0xff HALT */
