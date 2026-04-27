@@ -182,6 +182,7 @@ struct gdpy_code {
 	/* Name pool (identifiers as strings) */
 	char		**names;
 	int		  nnames;
+	struct gdpy_obj	**name_objs;	/* pre-interned string objects for names[] */
 
 	/* Local variable names */
 	char		**varnames;
@@ -411,6 +412,7 @@ struct gdpy_obj *gdpy_dict_new(void);
 struct gdpy_obj *gdpy_set_new(void);
 int		  gdpy_set_add(struct gdpy_obj *set, struct gdpy_obj *key);
 struct gdpy_obj *gdpy_code_new(void);
+void		  gdpy_code_intern_names(struct gdpy_code *c);
 struct gdpy_obj *gdpy_function_new(struct gdpy_code *code,
 				   struct gdpy_obj *globals);
 struct gdpy_obj *gdpy_cfunction_new(gdpy_cfunc_t fn, const char *name,

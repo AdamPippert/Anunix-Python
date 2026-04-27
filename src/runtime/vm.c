@@ -71,6 +71,8 @@ struct gdpy_frame *gdpy_frame_new(struct gdpy_vm *vm,
 		if (!f)
 			return NULL;
 	}
+	if (!code->name_objs && code->nnames > 0)
+		gdpy_code_intern_names(code);
 	f->back     = vm->frame;
 	f->code     = code;
 	f->pc       = code->code;

@@ -583,6 +583,17 @@ SYM(gdpy_step_x86_64):
 	jmp	.Ldispatch
 
 /* ==================================================================
+ * JUMP_ABSOLUTE (0x31) — unconditional jump to absolute byte offset.
+ * ================================================================== */
+.Lop_jump_absolute:
+	movl	1(%r14), %eax
+	movq	FRAME_CODE(%r12), %rcx
+	movq	CODE_BYTECODE(%rcx), %r14
+	addq	%rax, %r14
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+/* ==================================================================
  * CALL (0x50) — call a callable with argc positional args.
  * Warm handler: bypasses gdpy_step wrapper, calls gdpy_op_call directly.
  * ================================================================== */
@@ -699,9 +710,9 @@ SYM(gdpy_step_x86_64):
 	.long	.Lcold_fallback         - .Ljump_table	/* 0x24–0x2f */
 	.endr
 	/* 0x30–0x3f */
-	.rept	3
-	.long	.Lcold_fallback         - .Ljump_table	/* 0x30–0x32 */
-	.endr
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x30 */
+	.long	.Lop_jump_absolute      - .Ljump_table	/* 0x31 JUMP_ABSOLUTE */
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x32 */
 	.long	.Lop_pop_jump_if_false  - .Ljump_table	/* 0x33 POP_JUMP_IF_FALSE */
 	.rept	12
 	.long	.Lcold_fallback         - .Ljump_table	/* 0x34–0x3f */

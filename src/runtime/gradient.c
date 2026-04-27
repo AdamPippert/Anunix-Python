@@ -298,19 +298,22 @@ int gdpy_op_store_global(struct gdpy_vm *vm GDPY_UNUSED, struct gdpy_frame *f,
 
 int gdpy_op_load_name(struct gdpy_vm *vm, struct gdpy_frame *f, uint32_t arg)
 {
-	const char *name = f->code->names[arg];
 	struct gdpy_obj *v = NULL;
 
-	/* Search: locals → globals → builtins */
-	if (f->locals)
-		v = gdpy_dict_get_str(f->locals, name);
-	if (!v)
-		v = gdpy_dict_get_str(f->globals, name);
-	if (!v)
-		v = gdpy_dict_get_str(f->builtins, name);
+	if (f->code->name_objs) {
+		struct gdpy_obj *key = f->code->name_objs[arg];
+		if (f->locals) v = gdpy_dict_get(f->locals, key);
+		if (!v) v = gdpy_dict_get(f->globals, key);
+		if (!v) v = gdpy_dict_get(f->builtins, key);
+	} else {
+		const char *name = f->code->names[arg];
+		if (f->locals) v = gdpy_dict_get_str(f->locals, name);
+		if (!v) v = gdpy_dict_get_str(f->globals, name);
+		if (!v) v = gdpy_dict_get_str(f->builtins, name);
+	}
 	if (!v) {
 		gdpy_vm_set_exc(vm, "NameError",
-			"name '%s' is not defined", name);
+			"name '%s' is not defined", f->code->names[arg]);
 		return GDPY_STEP_EXCEPTION;
 	}
 	gdpy_push(f, v);
@@ -322,7 +325,10 @@ int gdpy_op_store_name(struct gdpy_vm *vm GDPY_UNUSED, struct gdpy_frame *f,
 {
 	struct gdpy_obj *v = gdpy_pop(f);
 	struct gdpy_obj *target = f->locals ? f->locals : f->globals;
-	gdpy_dict_set_str(target, f->code->names[arg], v);
+	if (f->code->name_objs)
+		gdpy_dict_set(target, f->code->name_objs[arg], v);
+	else
+		gdpy_dict_set_str(target, f->code->names[arg], v);
 	GDPY_DECREF(v);
 	return GDPY_STEP_CONTINUE;
 }

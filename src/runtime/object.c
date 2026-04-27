@@ -2127,6 +2127,11 @@ static void code_dealloc(struct gdpy_obj *a)
 	for (int i = 0; i < c->nnames; i++)
 		free(c->names[i]);
 	free(c->names);
+	if (c->name_objs) {
+		for (int i = 0; i < c->nnames; i++)
+			if (c->name_objs[i]) GDPY_DECREF(c->name_objs[i]);
+		free(c->name_objs);
+	}
 	for (int i = 0; i < c->nvarnames; i++)
 		free(c->varnames[i]);
 	free(c->varnames);
@@ -2137,6 +2142,15 @@ static void code_dealloc(struct gdpy_obj *a)
 		free(c->cellvars[i]);
 	free(c->cellvars);
 	free(c);
+}
+
+void gdpy_code_intern_names(struct gdpy_code *c)
+{
+	if (!c->nnames) return;
+	c->name_objs = calloc((size_t)c->nnames, sizeof(*c->name_objs));
+	if (!c->name_objs) return;
+	for (int i = 0; i < c->nnames; i++)
+		c->name_objs[i] = gdpy_str_intern(c->names[i], strlen(c->names[i]));
 }
 
 const struct gdpy_type_ops gdpy_code_ops = {
