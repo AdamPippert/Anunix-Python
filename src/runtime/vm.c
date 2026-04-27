@@ -10,10 +10,10 @@
 
 extern int gdpy_vm_init_builtins(struct gdpy_vm *vm);
 
-/* Frame pool — recycle frames instead of calloc/free on every call */
-#define FRAME_POOL_CAP 64
-static struct gdpy_frame *frame_pool[FRAME_POOL_CAP];
-static int frame_pool_size = 0;
+/* Frame pool — recycle frames instead of calloc/free on every call.
+ * Exposed as non-static for inline asm access in dispatch.S. */
+struct gdpy_frame *gdpy_frame_pool[GDPY_FRAME_POOL_CAP];
+int gdpy_frame_pool_size = 0;
 
 struct gdpy_vm *gdpy_vm_create(void)
 {
@@ -54,8 +54,8 @@ struct gdpy_frame *gdpy_frame_new(struct gdpy_vm *vm,
 				  struct gdpy_obj *locals)
 {
 	struct gdpy_frame *f;
-	if (frame_pool_size > 0) {
-		f = frame_pool[--frame_pool_size];
+	if (gdpy_frame_pool_size > 0) {
+		f = gdpy_frame_pool[--gdpy_frame_pool_size];
 		/* Null fastlocals up to this code's nvarnames (handles when new
 		 * function has more locals than previous user of this frame) */
 		for (int i = 0; i < code->nvarnames; i++)
@@ -121,8 +121,8 @@ void gdpy_frame_free(struct gdpy_frame *frame)
 	GDPY_DECREF(frame->pending_kwnames);
 	frame->pending_kwnames = NULL;
 
-	if (frame_pool_size < FRAME_POOL_CAP) {
-		frame_pool[frame_pool_size++] = frame;
+	if (gdpy_frame_pool_size < GDPY_FRAME_POOL_CAP) {
+		gdpy_frame_pool[gdpy_frame_pool_size++] = frame;
 		return;
 	}
 	free(frame);
@@ -148,9 +148,9 @@ struct gdpy_frame *gdpy_frame_new_fast(struct gdpy_vm *vm,
 				       struct gdpy_code *code,
 				       struct gdpy_obj *globals)
 {
-	if (frame_pool_size == 0)
+	if (gdpy_frame_pool_size == 0)
 		return NULL;
-	struct gdpy_frame *f = frame_pool[--frame_pool_size];
+	struct gdpy_frame *f = gdpy_frame_pool[--gdpy_frame_pool_size];
 	/* Zero only non-arg locals (arg slots get overwritten by caller). */
 	for (int i = code->argcount; i < code->nvarnames; i++)
 		f->fastlocals[i] = NULL;
@@ -178,8 +178,8 @@ void gdpy_frame_free_fast(struct gdpy_frame *frame)
 		GDPY_DECREF(frame->fastlocals[i]);
 		frame->fastlocals[i] = NULL;
 	}
-	if (frame_pool_size < FRAME_POOL_CAP) {
-		frame_pool[frame_pool_size++] = frame;
+	if (gdpy_frame_pool_size < GDPY_FRAME_POOL_CAP) {
+		gdpy_frame_pool[gdpy_frame_pool_size++] = frame;
 		return;
 	}
 	free(frame);

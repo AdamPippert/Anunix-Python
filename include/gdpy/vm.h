@@ -164,6 +164,11 @@ struct gdpy_frame *gdpy_frame_new_fast(struct gdpy_vm *vm,
 				       struct gdpy_obj *globals);
 void		   gdpy_frame_free_fast(struct gdpy_frame *frame);
 
+/* Frame pool — exposed for inline asm in dispatch.S. */
+#define GDPY_FRAME_POOL_CAP 64
+extern struct gdpy_frame *gdpy_frame_pool[GDPY_FRAME_POOL_CAP];
+extern int                gdpy_frame_pool_size;
+
 /* ---------- exception helpers ---------------------------------------- */
 
 void gdpy_vm_set_exc(struct gdpy_vm *vm, const char *type,

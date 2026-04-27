@@ -59,8 +59,12 @@
 
 /* ---- struct gdpy_vm offsets ------------------------------------------- */
 .set VM_FRAME,         0        /* struct gdpy_frame *frame */
+.set VM_BUILTINS,      32       /* struct gdpy_obj *builtins */
 .set VM_OP_FREQ,       56       /* uint64_t op_freq[256] */
 .set VM_TOTAL_STEPS,   2104     /* uint64_t total_steps */
+
+/* ---- Frame pool (gdpy_frame_pool / gdpy_frame_pool_size in vm.c) ------- */
+.set FRAME_POOL_CAP,   64       /* must match GDPY_FRAME_POOL_CAP in vm.h */
 
 /* ---- GDPy opcodes (ordered by expected dispatch frequency) ------------- */
 .set OP_LOAD_FAST,     0x00
@@ -950,14 +954,36 @@ SYM(gdpy_step_x86_64):
 	/* globals = fn->globals */
 	movq	8(%rax), %rdx			/* rdx = fn->globals */
 
-	/* gdpy_frame_new_fast(vm, code, globals) — rsi=code, rdx=globals already set.
-	 * Returns NULL if pool empty; fall back to gdpy_op_call which uses calloc path. */
-	movq	%rbx, %rdi
-	call	SYM(gdpy_frame_new_fast)
-	testq	%rax, %rax
+	/* Inline gdpy_frame_new_fast: rsi=code, rdx=globals, r12=parent, rbx=vm */
+	movl	SYM(gdpy_frame_pool_size)(%rip), %eax
+	testl	%eax, %eax
 	jz	.Lcall_slow			/* pool empty — fall back */
+	decl	%eax
+	leaq	SYM(gdpy_frame_pool)(%rip), %rcx
+	movq	(%rcx,%rax,8), %r14		/* r14 = new frame */
+	movl	%eax, SYM(gdpy_frame_pool_size)(%rip)
 
-	movq	%rax, %r14			/* r14 = new_frame (temporary) */
+	/* Zero fastlocals[argc..nvarnames-1] — 0 iterations for 1-arg functions */
+	movl	CODE_NVARNAMES(%rsi), %eax
+	cmpl	%r15d, %eax
+	jle	.Lcall_init_frame
+	movl	%r15d, %ecx
+.Lcall_zero_extra_locals:
+	movq	$0, FRAME_FASTLOCALS(%r14,%rcx,8)
+	incl	%ecx
+	cmpl	%eax, %ecx
+	jl	.Lcall_zero_extra_locals
+
+.Lcall_init_frame:
+	movl	$0, FRAME_SP(%r14)
+	movq	%r12, FRAME_BACK(%r14)
+	movq	%rsi, FRAME_CODE(%r14)
+	movq	CODE_BYTECODE(%rsi), %rax
+	movq	%rax, FRAME_PC(%r14)
+	movq	%rdx, FRAME_GLOBALS(%r14)
+	movq	$0, FRAME_LOCALS(%r14)
+	movq	VM_BUILTINS(%rbx), %rax
+	movq	%rax, FRAME_BUILTINS(%r14)
 
 	/* Transfer args: stack[sp-argc..sp-1] → new_frame->fastlocals[0..argc-1].
 	 * No INCREF/DECREF — ownership moves from parent stack to fastlocals. */
@@ -1304,9 +1330,34 @@ SYM(gdpy_step_x86_64):
 	movq	FRAME_STACK(%r12,%rcx,8), %r13
 	movl	%ecx, FRAME_SP(%r12)
 
-	/* Free current (child) frame — fast variant skips cold cache lines. */
-	movq	%r12, %rdi
-	call	SYM(gdpy_frame_free_fast)
+	/* Inline frame_free_fast: DECREF fastlocals, push frame to pool.
+	 * r12=child frame, r13=retval, r15=parent frame, rbx=vm */
+	movq	FRAME_CODE(%r12), %rax
+	movl	CODE_NVARNAMES(%rax), %ecx
+	testl	%ecx, %ecx
+	jz	.Lreturn_to_pool
+
+	xorl	%eax, %eax			/* loop index i = 0 */
+.Lreturn_ff_decref:
+	movq	FRAME_FASTLOCALS(%r12,%rax,8), %rdi
+	movq	$0, FRAME_FASTLOCALS(%r12,%rax,8)
+	testq	%rdi, %rdi
+	jz	.Lreturn_ff_next
+	subl	$1, OBJ_REFCOUNT(%rdi)
+	jz	.Lreturn_ff_dealloc		/* cold: refcount hit 0 */
+.Lreturn_ff_next:
+	incl	%eax
+	cmpl	%ecx, %eax
+	jl	.Lreturn_ff_decref
+
+.Lreturn_to_pool:
+	movl	SYM(gdpy_frame_pool_size)(%rip), %eax
+	cmpl	$FRAME_POOL_CAP, %eax
+	jge	.Lreturn_ff_overflow		/* cold: pool full */
+	leaq	SYM(gdpy_frame_pool)(%rip), %rcx
+	movq	%r12, (%rcx,%rax,8)
+	incl	%eax
+	movl	%eax, SYM(gdpy_frame_pool_size)(%rip)
 
 	/* Switch to parent. */
 	movq	%r15, %r12
@@ -1314,6 +1365,27 @@ SYM(gdpy_step_x86_64):
 	movq	FRAME_PC(%r12), %r14
 
 	/* Push retval onto parent's stack. */
+	movl	FRAME_SP(%r12), %ecx
+	movq	%r13, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+
+	/* Cold paths for inline frame_free_fast */
+.Lreturn_ff_dealloc:			/* refcount hit 0 in decref loop */
+	pushq	%rcx				/* save nlocals */
+	pushq	%rax				/* save loop index */
+	call	SYM(gdpy_obj_dealloc)
+	popq	%rax
+	popq	%rcx
+	jmp	.Lreturn_ff_next
+
+.Lreturn_ff_overflow:			/* pool full — free frame */
+	movq	%r12, %rdi
+	call	SYM(free)
+	/* Switch to parent and push retval (same as hot path) */
+	movq	%r15, %r12
+	movq	%r12, VM_FRAME(%rbx)
+	movq	FRAME_PC(%r12), %r14
 	movl	FRAME_SP(%r12), %ecx
 	movq	%r13, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
