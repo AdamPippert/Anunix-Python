@@ -1434,119 +1434,101 @@ GDPY_HOT int gdpy_step(struct gdpy_vm *vm, struct gdpy_frame *f)
 	/* Update gradient profile */
 	gdpy_gd_update_profile(vm, opcode);
 
-	/*
-	 * The gradient direction selector: if-chain ordered by frequency.
-	 *
-	 * Initial ordering: LOAD_FAST (most common), STORE_FAST, LOAD_CONST,
-	 * BINARY_ADD, POP_TOP, CALL, RETURN_VALUE, ...
-	 *
-	 * After GDPY_GD_WARMUP_STEPS, gdpy_gd_resort() re-sorts this chain
-	 * using observed op_freq[] to minimize expected comparisons.
-	 */
-
+	/* O(1) jump-table dispatch — compiler generates a branch table for
+	 * contiguous or near-contiguous opcode values */
+	switch (opcode) {
 	/* Group 0: most frequent stack/name ops */
-	if (opcode == GDPY_OP_LOAD_FAST)    return gdpy_op_load_fast(vm, f, arg);
-	if (opcode == GDPY_OP_STORE_FAST)   return gdpy_op_store_fast(vm, f, arg);
-	if (opcode == GDPY_OP_LOAD_CONST)   return gdpy_op_load_const(vm, f, arg);
-	if (opcode == GDPY_OP_POP_TOP)      return gdpy_op_pop_top(vm, f);
-	if (opcode == GDPY_OP_LOAD_GLOBAL)  return gdpy_op_load_global(vm, f, arg);
-	if (opcode == GDPY_OP_LOAD_NAME)    return gdpy_op_load_name(vm, f, arg);
-	if (opcode == GDPY_OP_STORE_NAME)   return gdpy_op_store_name(vm, f, arg);
+	case GDPY_OP_LOAD_FAST:    return gdpy_op_load_fast(vm, f, arg);
+	case GDPY_OP_STORE_FAST:   return gdpy_op_store_fast(vm, f, arg);
+	case GDPY_OP_LOAD_CONST:   return gdpy_op_load_const(vm, f, arg);
+	case GDPY_OP_POP_TOP:      return gdpy_op_pop_top(vm, f);
+	case GDPY_OP_LOAD_GLOBAL:  return gdpy_op_load_global(vm, f, arg);
+	case GDPY_OP_LOAD_NAME:    return gdpy_op_load_name(vm, f, arg);
+	case GDPY_OP_STORE_NAME:   return gdpy_op_store_name(vm, f, arg);
+	case GDPY_OP_DELETE_NAME:  return gdpy_op_delete_name(vm, f, arg);
+	case GDPY_OP_PUSH_NULL:    return gdpy_op_push_null(vm, f);
+	case GDPY_OP_LOAD_CLOSURE: return gdpy_op_load_closure(vm, f, arg);
+	case GDPY_OP_LOAD_DEREF:   return gdpy_op_load_deref(vm, f, arg);
+	case GDPY_OP_STORE_DEREF:  return gdpy_op_store_deref(vm, f, arg);
+	case GDPY_OP_MAKE_CELL:    return gdpy_op_make_cell(vm, f, arg);
+	case GDPY_OP_STORE_GLOBAL: return gdpy_op_store_global(vm, f, arg);
 
-	/* Group 1: arithmetic (very frequent in numeric code) */
-	if (opcode == GDPY_OP_BINARY_ADD)   return gdpy_op_binary_add(vm, f);
-	if (opcode == GDPY_OP_BINARY_SUB)   return gdpy_op_binary_sub(vm, f);
-	if (opcode == GDPY_OP_BINARY_MUL)   return gdpy_op_binary_mul(vm, f);
-	if (opcode == GDPY_OP_BINARY_DIV)   return gdpy_op_binary_div(vm, f);
-	if (opcode == GDPY_OP_BINARY_MOD)   return gdpy_op_binary_mod(vm, f);
+	/* Group 1: arithmetic */
+	case GDPY_OP_BINARY_ADD:      return gdpy_op_binary_add(vm, f);
+	case GDPY_OP_BINARY_SUB:      return gdpy_op_binary_sub(vm, f);
+	case GDPY_OP_BINARY_MUL:      return gdpy_op_binary_mul(vm, f);
+	case GDPY_OP_BINARY_DIV:      return gdpy_op_binary_div(vm, f);
+	case GDPY_OP_BINARY_MOD:      return gdpy_op_binary_mod(vm, f);
+	case GDPY_OP_BINARY_POW:      return gdpy_op_binary_pow(vm, f);
+	case GDPY_OP_BINARY_FLOOR_DIV:return gdpy_op_binary_floor_div(vm, f);
+	case GDPY_OP_BINARY_MATMUL:   return gdpy_op_binary_matmul(vm, f);
+	case GDPY_OP_BINARY_AND:      return gdpy_op_binary_and(vm, f);
+	case GDPY_OP_BINARY_OR:       return gdpy_op_binary_or(vm, f);
+	case GDPY_OP_BINARY_XOR:      return gdpy_op_binary_xor(vm, f);
+	case GDPY_OP_BINARY_LSHIFT:   return gdpy_op_binary_lshift(vm, f);
+	case GDPY_OP_BINARY_RSHIFT:   return gdpy_op_binary_rshift(vm, f);
+	case GDPY_OP_UNARY_NEG:       return gdpy_op_unary_neg(vm, f);
+	case GDPY_OP_UNARY_NOT:       return gdpy_op_unary_not(vm, f);
+	case GDPY_OP_UNARY_INVERT:    return gdpy_op_unary_invert(vm, f);
+	case GDPY_OP_UNARY_POSITIVE:  return gdpy_op_unary_pos(vm, f);
 
-	/* Group 2: control flow */
-	if (opcode == GDPY_OP_JUMP_FORWARD)      return gdpy_op_jump_forward(vm, f, arg);
-	if (opcode == GDPY_OP_JUMP_ABSOLUTE)     return gdpy_op_jump_absolute(vm, f, arg);
-	if (opcode == GDPY_OP_POP_JUMP_IF_FALSE) return gdpy_op_pop_jump_if_false(vm, f, arg);
-	if (opcode == GDPY_OP_POP_JUMP_IF_TRUE)  return gdpy_op_pop_jump_if_true(vm, f, arg);
+	/* Group 2: comparisons */
+	case GDPY_OP_COMPARE_EQ:     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_EQ);
+	case GDPY_OP_COMPARE_NE:     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_NE);
+	case GDPY_OP_COMPARE_LT:     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_LT);
+	case GDPY_OP_COMPARE_LE:     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_LE);
+	case GDPY_OP_COMPARE_GT:     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_GT);
+	case GDPY_OP_COMPARE_GE:     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_GE);
+	case GDPY_OP_COMPARE_IS:     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_IS);
+	case GDPY_OP_COMPARE_IS_NOT: return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_IS_NOT);
+	case GDPY_OP_COMPARE_IN:     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_IN);
+	case GDPY_OP_COMPARE_NOT_IN: return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_NOT_IN);
 
-	/* Group 3: function call */
-	if (opcode == GDPY_OP_CALL)          return gdpy_op_call(vm, f, arg);
-	if (opcode == GDPY_OP_RETURN_VALUE)  return gdpy_op_return_value(vm, f);
-	if (opcode == GDPY_OP_MAKE_FUNCTION) return gdpy_op_make_function(vm, f, arg);
-	if (opcode == GDPY_OP_PUSH_NULL)     return gdpy_op_push_null(vm, f);
+	/* Group 3: control flow */
+	case GDPY_OP_JUMP_FORWARD:      return gdpy_op_jump_forward(vm, f, arg);
+	case GDPY_OP_JUMP_ABSOLUTE:     return gdpy_op_jump_absolute(vm, f, arg);
+	case GDPY_OP_POP_JUMP_IF_FALSE: return gdpy_op_pop_jump_if_false(vm, f, arg);
+	case GDPY_OP_POP_JUMP_IF_TRUE:  return gdpy_op_pop_jump_if_true(vm, f, arg);
+	case GDPY_OP_JUMP_IF_TRUE_OR_POP:
+		if (gdpy_obj_is_true(GDPY_TOS(f)))
+			f->pc = f->code->code + arg;
+		else
+			GDPY_DECREF(gdpy_pop(f));
+		return GDPY_STEP_CONTINUE;
+	case GDPY_OP_JUMP_IF_FALSE_OR_POP:
+		if (!gdpy_obj_is_true(GDPY_TOS(f)))
+			f->pc = f->code->code + arg;
+		else
+			GDPY_DECREF(gdpy_pop(f));
+		return GDPY_STEP_CONTINUE;
 
-	/* Group 4: iteration */
-	if (opcode == GDPY_OP_GET_ITER)  return gdpy_op_get_iter(vm, f);
-	if (opcode == GDPY_OP_FOR_ITER)  return gdpy_op_for_iter(vm, f, arg);
+	/* Group 4: function call */
+	case GDPY_OP_CALL:          return gdpy_op_call(vm, f, arg);
+	case GDPY_OP_RETURN_VALUE:  return gdpy_op_return_value(vm, f);
+	case GDPY_OP_MAKE_FUNCTION: return gdpy_op_make_function(vm, f, arg);
+	case GDPY_OP_CALL_FUNCTION_EX: return gdpy_op_call_function_ex(vm, f, arg);
+	case GDPY_OP_YIELD_VALUE:   return gdpy_op_yield_value(vm, f);
 
-	/* Group 5: comparisons */
-	if (opcode == GDPY_OP_COMPARE_EQ)     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_EQ);
-	if (opcode == GDPY_OP_COMPARE_NE)     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_NE);
-	if (opcode == GDPY_OP_COMPARE_LT)     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_LT);
-	if (opcode == GDPY_OP_COMPARE_LE)     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_LE);
-	if (opcode == GDPY_OP_COMPARE_GT)     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_GT);
-	if (opcode == GDPY_OP_COMPARE_GE)     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_GE);
-	if (opcode == GDPY_OP_COMPARE_IS)     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_IS);
-	if (opcode == GDPY_OP_COMPARE_IS_NOT) return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_IS_NOT);
-	if (opcode == GDPY_OP_COMPARE_IN)     return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_IN);
-	if (opcode == GDPY_OP_COMPARE_NOT_IN) return gdpy_op_compare(vm, f, GDPY_OP_COMPARE_NOT_IN);
+	/* Group 5: iteration */
+	case GDPY_OP_GET_ITER:  return gdpy_op_get_iter(vm, f);
+	case GDPY_OP_FOR_ITER:  return gdpy_op_for_iter(vm, f, arg);
 
 	/* Group 6: stack manipulation */
-	if (opcode == GDPY_OP_DUP_TOP)    return gdpy_op_dup_top(vm, f);
-	if (opcode == GDPY_OP_ROT_TWO)    return gdpy_op_rot_two(vm, f);
-	if (opcode == GDPY_OP_ROT_THREE)  return gdpy_op_rot_three(vm, f);
+	case GDPY_OP_DUP_TOP:   return gdpy_op_dup_top(vm, f);
+	case GDPY_OP_ROT_TWO:   return gdpy_op_rot_two(vm, f);
+	case GDPY_OP_ROT_THREE: return gdpy_op_rot_three(vm, f);
 
 	/* Group 7: object construction */
-	if (opcode == GDPY_OP_BUILD_LIST)  return gdpy_op_build_list(vm, f, arg);
-	if (opcode == GDPY_OP_BUILD_TUPLE) return gdpy_op_build_tuple(vm, f, arg);
-	if (opcode == GDPY_OP_BUILD_DICT)  return gdpy_op_build_dict(vm, f, arg);
-	if (opcode == GDPY_OP_BUILD_SET)   return gdpy_op_build_set(vm, f, arg);
-	if (opcode == GDPY_OP_BUILD_STRING) return gdpy_op_build_string(vm, f, arg);
-	if (opcode == GDPY_OP_LIST_APPEND) return gdpy_op_list_append(vm, f, arg);
-	if (opcode == GDPY_OP_SET_ADD)    return gdpy_op_set_add(vm, f, arg);
-	if (opcode == GDPY_OP_MAP_ADD)    return gdpy_op_map_add(vm, f, arg);
-
-	/* Group 8: attributes and subscripts */
-	if (opcode == GDPY_OP_LOAD_ATTR)   return gdpy_op_load_attr(vm, f, arg);
-	if (opcode == GDPY_OP_STORE_ATTR)  return gdpy_op_store_attr(vm, f, arg);
-	if (opcode == GDPY_OP_LOAD_SUBSCR) return gdpy_op_load_subscr(vm, f);
-	if (opcode == GDPY_OP_STORE_SUBSCR) return gdpy_op_store_subscr(vm, f);
-	if (opcode == GDPY_OP_LOAD_METHOD) return gdpy_op_load_method(vm, f, arg);
-
-	/* Group 9: more arithmetic */
-	if (opcode == GDPY_OP_BINARY_POW)       return gdpy_op_binary_pow(vm, f);
-	if (opcode == GDPY_OP_BINARY_FLOOR_DIV) return gdpy_op_binary_floor_div(vm, f);
-	if (opcode == GDPY_OP_BINARY_MATMUL)    return gdpy_op_binary_matmul(vm, f);
-	if (opcode == GDPY_OP_BINARY_AND)       return gdpy_op_binary_and(vm, f);
-	if (opcode == GDPY_OP_BINARY_OR)        return gdpy_op_binary_or(vm, f);
-	if (opcode == GDPY_OP_BINARY_XOR)       return gdpy_op_binary_xor(vm, f);
-	if (opcode == GDPY_OP_BINARY_LSHIFT)    return gdpy_op_binary_lshift(vm, f);
-	if (opcode == GDPY_OP_BINARY_RSHIFT)    return gdpy_op_binary_rshift(vm, f);
-
-	/* Group 10: unary */
-	if (opcode == GDPY_OP_UNARY_NEG)     return gdpy_op_unary_neg(vm, f);
-	if (opcode == GDPY_OP_UNARY_NOT)     return gdpy_op_unary_not(vm, f);
-	if (opcode == GDPY_OP_UNARY_INVERT)  return gdpy_op_unary_invert(vm, f);
-	if (opcode == GDPY_OP_UNARY_POSITIVE) return gdpy_op_unary_pos(vm, f);
-
-	/* Group 11: misc */
-	if (opcode == GDPY_OP_STORE_GLOBAL) return gdpy_op_store_global(vm, f, arg);
-	if (opcode == GDPY_OP_DELETE_NAME)  return gdpy_op_delete_name(vm, f, arg);
-	if (opcode == GDPY_OP_UNPACK_SEQUENCE) return gdpy_op_unpack_sequence(vm, f, arg);
-	if (opcode == GDPY_OP_PUSH_BLOCK)   return gdpy_op_push_block(vm, f, arg);
-	if (opcode == GDPY_OP_POP_BLOCK)    return gdpy_op_pop_block(vm, f);
-	if (opcode == GDPY_OP_RAISE_VARARGS) return gdpy_op_raise_varargs(vm, f, arg);
-	if (opcode == GDPY_OP_IMPORT_NAME)  return gdpy_op_import_name(vm, f, arg);
-	if (opcode == GDPY_OP_IMPORT_FROM)  return gdpy_op_import_from(vm, f, arg);
-	if (opcode == GDPY_OP_FORMAT_VALUE) return gdpy_op_format_value(vm, f, arg);
-	if (opcode == GDPY_OP_ASSERT_FAIL)  return gdpy_op_assert_fail(vm, f, arg);
-	if (opcode == GDPY_OP_GET_LEN)      return gdpy_op_get_len(vm, f);
-	if (opcode == GDPY_OP_CALL_FUNCTION_EX) return gdpy_op_call_function_ex(vm, f, arg);
-	if (opcode == GDPY_OP_CHECK_EXC_MATCH) return gdpy_op_check_exc_match(vm, f);
-	if (opcode == GDPY_OP_POP_EXC_INFO) return gdpy_op_pop_exc_info(vm, f);
-	if (opcode == GDPY_OP_LOAD_CLOSURE) return gdpy_op_load_closure(vm, f, arg);
-	if (opcode == GDPY_OP_LOAD_DEREF)   return gdpy_op_load_deref(vm, f, arg);
-	if (opcode == GDPY_OP_STORE_DEREF)  return gdpy_op_store_deref(vm, f, arg);
-	if (opcode == GDPY_OP_MAKE_CELL)    return gdpy_op_make_cell(vm, f, arg);
-	if (opcode == GDPY_OP_YIELD_VALUE)  return gdpy_op_yield_value(vm, f);
-	if (opcode == GDPY_OP_BUILD_SLICE)  {
+	case GDPY_OP_BUILD_LIST:   return gdpy_op_build_list(vm, f, arg);
+	case GDPY_OP_BUILD_TUPLE:  return gdpy_op_build_tuple(vm, f, arg);
+	case GDPY_OP_BUILD_DICT:   return gdpy_op_build_dict(vm, f, arg);
+	case GDPY_OP_BUILD_SET:    return gdpy_op_build_set(vm, f, arg);
+	case GDPY_OP_BUILD_STRING: return gdpy_op_build_string(vm, f, arg);
+	case GDPY_OP_LIST_APPEND:  return gdpy_op_list_append(vm, f, arg);
+	case GDPY_OP_SET_ADD:      return gdpy_op_set_add(vm, f, arg);
+	case GDPY_OP_MAP_ADD:      return gdpy_op_map_add(vm, f, arg);
+	case GDPY_OP_UNPACK_SEQUENCE: return gdpy_op_unpack_sequence(vm, f, arg);
+	case GDPY_OP_BUILD_SLICE: {
 		struct gdpy_obj *step  = gdpy_pop(f);
 		struct gdpy_obj *stop  = gdpy_pop(f);
 		struct gdpy_obj *start = gdpy_pop(f);
@@ -1554,37 +1536,41 @@ GDPY_HOT int gdpy_step(struct gdpy_vm *vm, struct gdpy_frame *f)
 		GDPY_DECREF(start); GDPY_DECREF(stop); GDPY_DECREF(step);
 		return GDPY_STEP_CONTINUE;
 	}
-	if (opcode == GDPY_OP_KW_NAMES) {
-		/* Store the kwnames tuple for the upcoming CALL */
+
+	/* Group 8: attributes and subscripts */
+	case GDPY_OP_LOAD_ATTR:    return gdpy_op_load_attr(vm, f, arg);
+	case GDPY_OP_STORE_ATTR:   return gdpy_op_store_attr(vm, f, arg);
+	case GDPY_OP_LOAD_SUBSCR:  return gdpy_op_load_subscr(vm, f);
+	case GDPY_OP_STORE_SUBSCR: return gdpy_op_store_subscr(vm, f);
+	case GDPY_OP_LOAD_METHOD:  return gdpy_op_load_method(vm, f, arg);
+
+	/* Group 9: exceptions and blocks */
+	case GDPY_OP_PUSH_BLOCK:       return gdpy_op_push_block(vm, f, arg);
+	case GDPY_OP_POP_BLOCK:        return gdpy_op_pop_block(vm, f);
+	case GDPY_OP_RAISE_VARARGS:    return gdpy_op_raise_varargs(vm, f, arg);
+	case GDPY_OP_CHECK_EXC_MATCH:  return gdpy_op_check_exc_match(vm, f);
+	case GDPY_OP_POP_EXC_INFO:     return gdpy_op_pop_exc_info(vm, f);
+
+	/* Group 10: misc */
+	case GDPY_OP_IMPORT_NAME:   return gdpy_op_import_name(vm, f, arg);
+	case GDPY_OP_IMPORT_FROM:   return gdpy_op_import_from(vm, f, arg);
+	case GDPY_OP_FORMAT_VALUE:  return gdpy_op_format_value(vm, f, arg);
+	case GDPY_OP_ASSERT_FAIL:   return gdpy_op_assert_fail(vm, f, arg);
+	case GDPY_OP_GET_LEN:       return gdpy_op_get_len(vm, f);
+	case GDPY_OP_KW_NAMES: {
 		struct gdpy_obj *names = f->code->consts[arg];
 		GDPY_INCREF(names);
 		if (f->pending_kwnames) GDPY_DECREF(f->pending_kwnames);
 		f->pending_kwnames = names;
 		return GDPY_STEP_CONTINUE;
 	}
-	if (opcode == GDPY_OP_NOP) return GDPY_STEP_CONTINUE;
-	if (opcode == GDPY_OP_HALT) return GDPY_STEP_HALT;
+	case GDPY_OP_NOP:  return GDPY_STEP_CONTINUE;
+	case GDPY_OP_HALT: return GDPY_STEP_HALT;
 
-	/* Jump-if-true/false without pop */
-	if (opcode == GDPY_OP_JUMP_IF_TRUE_OR_POP) {
-		if (gdpy_obj_is_true(GDPY_TOS(f))) {
-			f->pc = f->code->code + arg;
-		} else {
-			GDPY_DECREF(gdpy_pop(f));
-		}
-		return GDPY_STEP_CONTINUE;
+	default:
+		gdpy_vm_set_exc(vm, "SystemError", "unknown opcode 0x%02X", opcode);
+		return GDPY_STEP_EXCEPTION;
 	}
-	if (opcode == GDPY_OP_JUMP_IF_FALSE_OR_POP) {
-		if (!gdpy_obj_is_true(GDPY_TOS(f))) {
-			f->pc = f->code->code + arg;
-		} else {
-			GDPY_DECREF(gdpy_pop(f));
-		}
-		return GDPY_STEP_CONTINUE;
-	}
-
-	gdpy_vm_set_exc(vm, "SystemError", "unknown opcode 0x%02X", opcode);
-	return GDPY_STEP_EXCEPTION;
 }
 
 /* ====================================================================
