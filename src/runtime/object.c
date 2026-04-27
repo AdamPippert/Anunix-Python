@@ -77,6 +77,19 @@ void gdpy_obj_dealloc(struct gdpy_obj *obj)
 {
 	if (!obj || obj->refcount != 0)
 		return;
+
+	/* Integers are GC-untracked leaf objects — fast path via freelist */
+	if (obj->type == GDPY_T_INT) {
+		if (int_fl_count < INT_FREELIST_CAP) {
+			obj->gc_next = int_fl_head;
+			int_fl_head  = obj;
+			int_fl_count++;
+		} else {
+			free(obj);
+		}
+		return;
+	}
+
 	/* Objects not in the GC list (singletons, statics) are immortal. */
 	if (!obj->gc_prev)
 		return;
@@ -87,14 +100,6 @@ void gdpy_obj_dealloc(struct gdpy_obj *obj)
 
 	if (obj->ops && obj->ops->dealloc)
 		obj->ops->dealloc(obj);
-
-	/* Recycle plain integers into the freelist to avoid malloc/free churn */
-	if (obj->type == GDPY_T_INT && int_fl_count < INT_FREELIST_CAP) {
-		obj->gc_next  = int_fl_head;
-		int_fl_head   = obj;
-		int_fl_count++;
-		return;
-	}
 	free(obj);
 }
 
@@ -2249,20 +2254,20 @@ struct gdpy_obj *gdpy_int_new(int64_t value)
 	}
 	struct gdpy_obj *o;
 	if (int_fl_head) {
+		/* Recycle from freelist: only refcount needs reset */
 		o           = int_fl_head;
 		int_fl_head = o->gc_next;
 		int_fl_count--;
+		o->refcount = 1;
+	} else {
+		/* Fresh alloc: integers are not GC-tracked (leaf objects) */
+		o = malloc(sizeof(*o));
+		if (!o) return NULL;
 		o->type     = GDPY_T_INT;
 		o->refcount = 1;
 		o->ops      = &gdpy_int_ops;
-		o->gc_next           = &gc_dummy;
-		o->gc_prev           = gc_dummy.gc_prev;
-		gc_dummy.gc_prev->gc_next = o;
-		gc_dummy.gc_prev     = o;
-		gdpy_gc_object_count++;
-	} else {
-		o = obj_alloc(GDPY_T_INT, &gdpy_int_ops);
-		if (!o) return NULL;
+		o->gc_prev  = NULL;
+		o->gc_next  = NULL;
 	}
 	o->v.i = value;
 	if (value >= INT_CACHE_MIN && value <= INT_CACHE_MAX) {
