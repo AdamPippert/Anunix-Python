@@ -220,8 +220,6 @@ SYM(gdpy_step_x86_64):
 	movq	%rax, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)			/* sp = sp-1 (net: pop2 push1) */
 
-	incq	VM_OP_FREQ(%rbx,%r15,8)
-	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
@@ -283,8 +281,6 @@ SYM(gdpy_step_x86_64):
 	call	SYM(gdpy_obj_dealloc)
 .Lcompare_lt_done:
 	addq	$16, %rsp
-	incq	VM_OP_FREQ(%rbx,%r15,8)
-	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
@@ -334,8 +330,6 @@ SYM(gdpy_step_x86_64):
 	movq	%r14, FRAME_PC(%r12)
 
 .Lpop_jif_done:
-	incq	VM_OP_FREQ(%rbx,%r15,8)
-	incq	VM_TOTAL_STEPS(%rbx)
 	jmp	.Ldispatch
 
 	/* ---- Cold fallback: call the C dispatch for everything else ------ */
@@ -379,9 +373,6 @@ SYM(gdpy_step_x86_64):
 	movq	%rdx, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
 
-	/* Update gradient profile and advance PC, then re-dispatch. */
-	incq	VM_OP_FREQ(%rbx,%r15,8)
-	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
@@ -413,8 +404,6 @@ SYM(gdpy_step_x86_64):
 	call	SYM(gdpy_obj_dealloc)
 
 .Lstore_fast_done:
-	incq	VM_OP_FREQ(%rbx,%r15,8)
-	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
@@ -436,8 +425,6 @@ SYM(gdpy_step_x86_64):
 	movq	%rsi, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
 
-	incq	VM_OP_FREQ(%rbx,%r15,8)
-	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
@@ -459,8 +446,6 @@ SYM(gdpy_step_x86_64):
 	call	SYM(gdpy_obj_dealloc)
 
 .Lpop_top_done:
-	incq	VM_OP_FREQ(%rbx,%r15,8)
-	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
@@ -470,8 +455,6 @@ SYM(gdpy_step_x86_64):
  * The return value is left on the stack; gdpy_eval() pops it.
  * ================================================================== */
 .Lop_return_value:
-	incq	VM_OP_FREQ(%rbx,%r15,8)
-	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	movl	$STEP_RETURN, %eax
