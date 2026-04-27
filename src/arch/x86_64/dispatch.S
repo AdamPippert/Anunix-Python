@@ -35,6 +35,12 @@
 .set CODE_CODELEN,     56       /* size_t codelen */
 .set CODE_CONSTS,      64       /* struct gdpy_obj **consts */
 .set CODE_NVARNAMES,   104      /* int nvarnames */
+.set CODE_NAME_OBJS,   96       /* struct gdpy_obj **name_objs */
+
+/* ---- struct gdpy_frame offsets (additional) ---------------------------- */
+.set FRAME_GLOBALS,    24       /* struct gdpy_obj *globals */
+.set FRAME_LOCALS,     32       /* struct gdpy_obj *locals */
+.set FRAME_BUILTINS,   40       /* struct gdpy_obj *builtins */
 
 /* ---- struct gdpy_obj offsets ------------------------------------------ */
 .set OBJ_TYPE,         0        /* gdpy_type_tag_t (int) */
@@ -619,23 +625,95 @@ SYM(gdpy_step_x86_64):
 	jnz	.Lepilogue
 	jmp	.Ldispatch
 
+/* ==================================================================
+ * LOAD_NAME (0x05) — inline fast path: direct dict lookup using pre-interned
+ * name_objs.  Falls back to C gdpy_op_load_name for slow paths (no name_objs,
+ * name not found).  %r13 holds the key across dict_get calls (callee-saved).
+ * ================================================================== */
 .Lop_load_name:
-	movl	1(%r14), %edx
+	movl	1(%r14), %r15d			/* r15 = arg */
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
+
+	movq	FRAME_CODE(%r12), %rcx
+	movq	CODE_NAME_OBJS(%rcx), %rcx	/* code->name_objs */
+	testq	%rcx, %rcx
+	jz	.Lload_name_slow		/* no name_objs → C slow path */
+	movq	(%rcx,%r15,8), %r13		/* r13 = key = name_objs[arg] */
+
+	movq	FRAME_LOCALS(%r12), %rdi
+	testq	%rdi, %rdi
+	jz	.Lload_name_try_globals
+	movq	%r13, %rsi
+	call	SYM(gdpy_dict_get)
+	testq	%rax, %rax
+	jnz	.Lload_name_push
+.Lload_name_try_globals:
+	movq	FRAME_GLOBALS(%r12), %rdi
+	movq	%r13, %rsi
+	call	SYM(gdpy_dict_get)
+	testq	%rax, %rax
+	jnz	.Lload_name_push
+	movq	FRAME_BUILTINS(%r12), %rdi
+	movq	%r13, %rsi
+	call	SYM(gdpy_dict_get)
+	testq	%rax, %rax
+	jz	.Lload_name_slow		/* not found → NameError via C */
+.Lload_name_push:
+	movl	FRAME_SP(%r12), %ecx
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+.Lload_name_slow:
 	movq	%rbx, %rdi
 	movq	%r12, %rsi
+	movl	%r15d, %edx
 	call	SYM(gdpy_op_load_name)
 	testl	%eax, %eax
 	jnz	.Lepilogue
 	jmp	.Ldispatch
 
+/* ==================================================================
+ * STORE_NAME (0x06) — inline fast path: pop TOS, call gdpy_dict_set with
+ * pre-interned key, DECREF value.  Falls back to C for slow paths.
+ * ================================================================== */
 .Lop_store_name:
-	movl	1(%r14), %edx
+	movl	1(%r14), %r15d			/* r15 = arg */
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
+
+	movq	FRAME_CODE(%r12), %rcx
+	movq	CODE_NAME_OBJS(%rcx), %rcx	/* code->name_objs */
+	testq	%rcx, %rcx
+	jz	.Lstore_name_slow		/* no name_objs → C slow path */
+	movq	(%rcx,%r15,8), %r13		/* r13 = key */
+
+	/* Pop value from eval stack. */
+	movl	FRAME_SP(%r12), %eax
+	decl	%eax
+	movl	%eax, FRAME_SP(%r12)
+	movq	FRAME_STACK(%r12,%rax,8), %r15	/* r15 = value (reuse reg) */
+
+	movq	FRAME_LOCALS(%r12), %rdi
+	testq	%rdi, %rdi
+	jnz	.Lstore_name_do_set
+	movq	FRAME_GLOBALS(%r12), %rdi
+.Lstore_name_do_set:
+	movq	%r13, %rsi			/* key */
+	movq	%r15, %rdx			/* value */
+	call	SYM(gdpy_dict_set)
+
+	/* DECREF value (r15 callee-saved, preserved across call). */
+	subl	$1, OBJ_REFCOUNT(%r15)
+	jnz	.Ldispatch
+	movq	%r15, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	jmp	.Ldispatch
+
+.Lstore_name_slow:
 	movq	%rbx, %rdi
 	movq	%r12, %rsi
+	movl	%r15d, %edx
 	call	SYM(gdpy_op_store_name)
 	testl	%eax, %eax
 	jnz	.Lepilogue
