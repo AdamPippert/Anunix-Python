@@ -32,8 +32,8 @@
 .set FRAME_CODE,       8
 .set FRAME_PC,         16
 .set FRAME_STACK,      48
-.set FRAME_SP,         16432
-.set FRAME_FASTLOCALS, 16440
+.set FRAME_SP,         560
+.set FRAME_FASTLOCALS, 568
 
 /* ---- struct gdpy_code offsets ----------------------------------------- */
 .set CODE_BYTECODE,    48

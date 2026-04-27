@@ -65,7 +65,7 @@
 
 /* ---------- memory limits --------------------------------------------- */
 
-#define GDPY_MAX_STACK		2048	/* value stack depth per frame */
+#define GDPY_MAX_STACK		64	/* value stack depth per frame */
 #define GDPY_MAX_LOCALS		512	/* local variable slots per frame */
 #define GDPY_MAX_CONSTS		65536	/* constants per code object */
 #define GDPY_MAX_NAMES		65536	/* names per code object */

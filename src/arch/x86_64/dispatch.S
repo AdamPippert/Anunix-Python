@@ -31,8 +31,8 @@
 .set FRAME_LOCALS,     32       /* struct gdpy_obj *locals */
 .set FRAME_BUILTINS,   40       /* struct gdpy_obj *builtins */
 .set FRAME_STACK,      48       /* stack[0] at this offset */
-.set FRAME_SP,         16432    /* int sp */
-.set FRAME_FASTLOCALS, 16440    /* fastlocals[0] */
+.set FRAME_SP,         560      /* int sp (after stack[64]*8 = 512B + 48B base) */
+.set FRAME_FASTLOCALS, 568      /* fastlocals[0] */
 
 /* ---- struct gdpy_code offsets ----------------------------------------- */
 .set CODE_ARGCOUNT,    20       /* int argcount */

@@ -28,17 +28,13 @@
 .set FRAME_STACK,      48
 
 /*
- * FRAME_SP = 16432 and FRAME_FASTLOCALS = 16440 are too large for AArch64
- * immediate addressing (max unsigned offset for 32-bit stores = 4095*4 =
- * 16380; add-immediate max = 4095).  We decompose via a high base:
- *
- *   frame_hi = frame + 16384   (= frame + (4 << 12))
- *   FRAME_SP         = frame_hi + 48
- *   FRAME_FASTLOCALS = frame_hi + 56
+ * With GDPY_MAX_STACK=64: FRAME_SP=560 and FRAME_FASTLOCALS=568, both within
+ * AArch64 12-bit unsigned immediate range (max 4095 for 32-bit, 8190 for 64-bit).
+ * frame_hi = frame + 0 = frame (FRAME_HI_SHIFT=0 kept for code structure).
  */
-.set FRAME_HI_SHIFT,   4       /* add xN, x20, #FRAME_HI_SHIFT, lsl #12 */
-.set FRAME_SP_LO,      48      /* [frame_hi, #FRAME_SP_LO]  → frame->sp */
-.set FRAME_FL_LO,      56      /* frame_hi + FRAME_FL_LO → &fastlocals[0] */
+.set FRAME_HI_SHIFT,   0       /* no shift needed — offsets now fit directly */
+.set FRAME_SP_LO,      560     /* [frame_hi, #FRAME_SP_LO]  → frame->sp */
+.set FRAME_FL_LO,      568     /* frame_hi + FRAME_FL_LO → &fastlocals[0] */
 
 /* ---- struct gdpy_code offsets ----------------------------------------- */
 .set CODE_BYTECODE,    48
