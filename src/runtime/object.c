@@ -46,6 +46,11 @@ struct gdpy_obj gdpy_ellipsis_singleton = {
 static struct gdpy_obj gc_dummy = { .gc_next = &gc_dummy, .gc_prev = &gc_dummy };
 size_t gdpy_gc_object_count = 0;
 
+/* Integer freelist — recycles INT objects to avoid malloc/free churn */
+#define INT_FREELIST_CAP 4096
+static struct gdpy_obj *int_fl_head  = NULL;
+static int              int_fl_count = 0;
+
 /* ---------- allocation ----------------------------------------------- */
 
 static struct gdpy_obj *obj_alloc(gdpy_type_tag_t type,
@@ -82,6 +87,14 @@ void gdpy_obj_dealloc(struct gdpy_obj *obj)
 
 	if (obj->ops && obj->ops->dealloc)
 		obj->ops->dealloc(obj);
+
+	/* Recycle plain integers into the freelist to avoid malloc/free churn */
+	if (obj->type == GDPY_T_INT && int_fl_count < INT_FREELIST_CAP) {
+		obj->gc_next  = int_fl_head;
+		int_fl_head   = obj;
+		int_fl_count++;
+		return;
+	}
 	free(obj);
 }
 
@@ -2234,9 +2247,23 @@ struct gdpy_obj *gdpy_int_new(int64_t value)
 			return int_cache[idx];
 		}
 	}
-	struct gdpy_obj *o = obj_alloc(GDPY_T_INT, &gdpy_int_ops);
-	if (!o)
-		return NULL;
+	struct gdpy_obj *o;
+	if (int_fl_head) {
+		o           = int_fl_head;
+		int_fl_head = o->gc_next;
+		int_fl_count--;
+		o->type     = GDPY_T_INT;
+		o->refcount = 1;
+		o->ops      = &gdpy_int_ops;
+		o->gc_next           = &gc_dummy;
+		o->gc_prev           = gc_dummy.gc_prev;
+		gc_dummy.gc_prev->gc_next = o;
+		gc_dummy.gc_prev     = o;
+		gdpy_gc_object_count++;
+	} else {
+		o = obj_alloc(GDPY_T_INT, &gdpy_int_ops);
+		if (!o) return NULL;
+	}
 	o->v.i = value;
 	if (value >= INT_CACHE_MIN && value <= INT_CACHE_MAX) {
 		int idx = (int)(value - INT_CACHE_MIN);
