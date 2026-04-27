@@ -398,6 +398,11 @@ extern const struct gdpy_type_ops gdpy_iter_ops;
 extern const struct gdpy_type_ops gdpy_generator_ops;
 extern const struct gdpy_type_ops gdpy_except_ops;
 
+/* ---------- integer freelist (exposed for asm inline path) ------------ */
+
+extern struct gdpy_obj *gdpy_int_fl_head;
+extern int              gdpy_int_fl_count;
+
 /* ---------- object construction --------------------------------------- */
 
 struct gdpy_obj *gdpy_int_new(int64_t value);

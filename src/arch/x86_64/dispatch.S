@@ -48,7 +48,12 @@
 .set OBJ_TYPE,         0        /* gdpy_type_tag_t (int) */
 .set OBJ_REFCOUNT,     4        /* uint32_t */
 .set OBJ_OPS,          8        /* struct gdpy_type_ops * */
+.set OBJ_GC_NEXT,      16       /* struct gdpy_obj *gc_next (freelist ptr) */
 .set OBJ_VAL,          32       /* union v (v.i = int64, v.f = double, …) */
+
+/* ---- Integer freelist inline constants --------------------------------- */
+.set INT_FREELIST_CAP, 4096     /* max free-list size before falling to free() */
+.set INT_CACHE_MAX,    256      /* values > this are never in the int cache */
 
 /* ---- struct gdpy_vm offsets ------------------------------------------- */
 .set VM_FRAME,         0        /* struct gdpy_frame *frame */
@@ -161,15 +166,21 @@ SYM(gdpy_step_x86_64):
 
 /* ==================================================================
  * BINARY_ADD (0x10) — pop a, b (both INT); push a+b.
- * Fast path: INT+INT. Non-INT falls back to C without touching sp.
  *
- * Stack frame: we subq $16 to create a 2-slot save area for a and b
- * across the gdpy_int_new and gdpy_obj_dealloc calls. This keeps
- * %rsp 16-byte aligned at every call site (prologue leaves it at ≡0).
+ * Inline fast path (result > INT_CACHE_MAX): bypass gdpy_int_new and
+ *   gdpy_obj_dealloc entirely — directly manipulate the freelist.
+ *   No function calls, no save area needed.
+ * Slow path: result ≤ 256 (may be cached) or freelist empty — fall
+ *   through to C call path which handles caching correctly.
+ *
+ * Register use throughout handler:
+ *   %rdx = a  (INT operand, callee-saved across inline ops)
+ *   %rsi = b  (INT operand)
+ *   %r13 = sum value (callee-saved)
+ *   %rax = result object pointer
+ *   %rcx = scratch
  * ================================================================== */
 .Lop_binary_add:
-	subq	$16, %rsp		/* reserve save area; rsp stays ≡0 mod 16 */
-
 	movl	FRAME_SP(%r12), %eax
 	leal	-1(%rax), %ecx
 	movq	FRAME_STACK(%r12,%rcx,8), %rsi	/* b = stack[sp-1] */
@@ -181,56 +192,123 @@ SYM(gdpy_step_x86_64):
 	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
 	jne	.Lbinary_add_fallback
 
-	/* Compute int64 sum. */
 	movq	OBJ_VAL(%rdx), %r13
-	addq	OBJ_VAL(%rsi), %r13
+	addq	OBJ_VAL(%rsi), %r13		/* r13 = sum */
 
 	/* Commit pop: sp = sp-2. */
 	leal	-2(%rax), %eax
 	movl	%eax, FRAME_SP(%r12)
 
-	/* Save a, b across gdpy_int_new call. */
-	movq	%rdx, 8(%rsp)
-	movq	%rsi, (%rsp)
+	/* Inline alloc: only for results outside the int cache range.
+	 * Values ≤ 256 may already be singletons; let gdpy_int_new handle them. */
+	cmpq	$INT_CACHE_MAX, %r13
+	jle	.Lbinary_add_slow		/* in cache range → C slow path */
 
-	movq	%r13, %rdi
-	call	SYM(gdpy_int_new)		/* rax = new int, or NULL on OOM */
+	movq	SYM(gdpy_int_fl_head)(%rip), %rax
+	testq	%rax, %rax
+	jz	.Lbinary_add_slow		/* freelist empty → C slow path */
 
-	movq	8(%rsp), %rdx			/* restore a */
-	movq	(%rsp), %rsi			/* restore b */
+	/* Pop one node from freelist and write result value. */
+	movq	OBJ_GC_NEXT(%rax), %rcx
+	movq	%rcx, SYM(gdpy_int_fl_head)(%rip)
+	decl	SYM(gdpy_int_fl_count)(%rip)
+	movl	$1, OBJ_REFCOUNT(%rax)		/* refcount = 1 */
+	movq	%r13, OBJ_VAL(%rax)		/* v.i = sum */
 
-	/* DECREF a. */
+	/* Inline DECREF a (%rdx): type is INT (already checked).
+	 * If refcount hits 0, push directly to freelist (bypass gdpy_obj_dealloc). */
 	subl	$1, OBJ_REFCOUNT(%rdx)
-	jnz	.Lbinary_add_decb
-	movq	%rax, 8(%rsp)			/* save result across dealloc */
+	jnz	.Lbinary_add_decb_inl
+	cmpl	$INT_FREELIST_CAP, SYM(gdpy_int_fl_count)(%rip)
+	jge	.Lbinary_add_dealloc_a		/* freelist full → call free() path */
+	movq	SYM(gdpy_int_fl_head)(%rip), %rcx
+	movq	%rcx, OBJ_GC_NEXT(%rdx)
+	movq	%rdx, SYM(gdpy_int_fl_head)(%rip)
+	incl	SYM(gdpy_int_fl_count)(%rip)
+.Lbinary_add_decb_inl:
+	/* Inline DECREF b (%rsi): type is INT. */
+	subl	$1, OBJ_REFCOUNT(%rsi)
+	jnz	.Lbinary_add_push
+	cmpl	$INT_FREELIST_CAP, SYM(gdpy_int_fl_count)(%rip)
+	jge	.Lbinary_add_dealloc_b		/* freelist full → call free() path */
+	movq	SYM(gdpy_int_fl_head)(%rip), %rcx
+	movq	%rcx, OBJ_GC_NEXT(%rsi)
+	movq	%rsi, SYM(gdpy_int_fl_head)(%rip)
+	incl	SYM(gdpy_int_fl_count)(%rip)
+.Lbinary_add_push:
+	movl	FRAME_SP(%r12), %ecx
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+	/* Rare: freelist full for a — call gdpy_obj_dealloc (saves %rax across call). */
+.Lbinary_add_dealloc_a:
+	subq	$16, %rsp
+	movq	%rax, (%rsp)
+	movq	%rsi, 8(%rsp)
 	movq	%rdx, %rdi
 	call	SYM(gdpy_obj_dealloc)
-	movq	8(%rsp), %rax
-.Lbinary_add_decb:
-	/* DECREF b. */
-	movq	(%rsp), %rsi			/* reload (may be clobbered by dealloc) */
+	movq	(%rsp), %rax
+	movq	8(%rsp), %rsi
+	addq	$16, %rsp
 	subl	$1, OBJ_REFCOUNT(%rsi)
-	jnz	.Lbinary_add_post
-	movq	%rax, (%rsp)			/* save result across dealloc */
+	jnz	.Lbinary_add_push
+	subq	$16, %rsp
+	movq	%rax, (%rsp)
 	movq	%rsi, %rdi
 	call	SYM(gdpy_obj_dealloc)
 	movq	(%rsp), %rax
-.Lbinary_add_post:
-	addq	$16, %rsp			/* free save area */
+	addq	$16, %rsp
+	jmp	.Lbinary_add_push
+
+	/* Rare: freelist full for b — call gdpy_obj_dealloc. */
+.Lbinary_add_dealloc_b:
+	subq	$16, %rsp
+	movq	%rax, (%rsp)
+	movq	%rsi, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	(%rsp), %rax
+	addq	$16, %rsp
+	jmp	.Lbinary_add_push
+
+	/* Slow path — result in cache range or freelist empty: use C functions.
+	 * Need save area for a, b across calls. %rsp is 16-aligned here. */
+.Lbinary_add_slow:
+	subq	$16, %rsp
+	movq	%rdx, 8(%rsp)
+	movq	%rsi, (%rsp)
+	movq	%r13, %rdi
+	call	SYM(gdpy_int_new)
+	movq	8(%rsp), %rdx
+	movq	(%rsp), %rsi
+	subl	$1, OBJ_REFCOUNT(%rdx)
+	jnz	.Lbinary_add_slow_decb
+	movq	%rax, 8(%rsp)
+	movq	%rdx, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	8(%rsp), %rax
+.Lbinary_add_slow_decb:
+	movq	(%rsp), %rsi
+	subl	$1, OBJ_REFCOUNT(%rsi)
+	jnz	.Lbinary_add_slow_post
+	movq	%rax, (%rsp)
+	movq	%rsi, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	(%rsp), %rax
+.Lbinary_add_slow_post:
+	addq	$16, %rsp
 	testq	%rax, %rax
 	jz	.Lbinary_add_exc
-
-	/* Push result at stack[sp], sp++. */
-	movl	FRAME_SP(%r12), %ecx		/* sp-2 */
+	movl	FRAME_SP(%r12), %ecx
 	movq	%rax, FRAME_STACK(%r12,%rcx,8)
-	incl	FRAME_SP(%r12)			/* sp = sp-1 (net: pop2 push1) */
-
+	incl	FRAME_SP(%r12)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
 
 .Lbinary_add_fallback:
-	addq	$16, %rsp
 	jmp	.Lcold_fallback
 
 .Lbinary_add_exc:
@@ -239,11 +317,9 @@ SYM(gdpy_step_x86_64):
 
 /* ==================================================================
  * BINARY_SUB (0x11) — pop a, b (both INT); push a-b.
- * Identical structure to BINARY_ADD; uses subq instead of addq.
+ * Same inline freelist structure as BINARY_ADD; uses subq instead.
  * ================================================================== */
 .Lop_binary_sub:
-	subq	$16, %rsp
-
 	movl	FRAME_SP(%r12), %eax
 	leal	-1(%rax), %ecx
 	movq	FRAME_STACK(%r12,%rcx,8), %rsi	/* b = stack[sp-1] */
@@ -256,49 +332,111 @@ SYM(gdpy_step_x86_64):
 	jne	.Lbinary_sub_fallback
 
 	movq	OBJ_VAL(%rdx), %r13
-	subq	OBJ_VAL(%rsi), %r13		/* difference */
+	subq	OBJ_VAL(%rsi), %r13		/* r13 = difference */
 
 	leal	-2(%rax), %eax
 	movl	%eax, FRAME_SP(%r12)
 
-	movq	%rdx, 8(%rsp)
-	movq	%rsi, (%rsp)
+	cmpq	$INT_CACHE_MAX, %r13
+	jle	.Lbinary_sub_slow
 
-	movq	%r13, %rdi
-	call	SYM(gdpy_int_new)
+	movq	SYM(gdpy_int_fl_head)(%rip), %rax
+	testq	%rax, %rax
+	jz	.Lbinary_sub_slow
 
-	movq	8(%rsp), %rdx
-	movq	(%rsp), %rsi
+	movq	OBJ_GC_NEXT(%rax), %rcx
+	movq	%rcx, SYM(gdpy_int_fl_head)(%rip)
+	decl	SYM(gdpy_int_fl_count)(%rip)
+	movl	$1, OBJ_REFCOUNT(%rax)
+	movq	%r13, OBJ_VAL(%rax)
 
 	subl	$1, OBJ_REFCOUNT(%rdx)
-	jnz	.Lbinary_sub_decb
-	movq	%rax, 8(%rsp)
+	jnz	.Lbinary_sub_decb_inl
+	cmpl	$INT_FREELIST_CAP, SYM(gdpy_int_fl_count)(%rip)
+	jge	.Lbinary_sub_dealloc_a
+	movq	SYM(gdpy_int_fl_head)(%rip), %rcx
+	movq	%rcx, OBJ_GC_NEXT(%rdx)
+	movq	%rdx, SYM(gdpy_int_fl_head)(%rip)
+	incl	SYM(gdpy_int_fl_count)(%rip)
+.Lbinary_sub_decb_inl:
+	subl	$1, OBJ_REFCOUNT(%rsi)
+	jnz	.Lbinary_sub_push
+	cmpl	$INT_FREELIST_CAP, SYM(gdpy_int_fl_count)(%rip)
+	jge	.Lbinary_sub_dealloc_b
+	movq	SYM(gdpy_int_fl_head)(%rip), %rcx
+	movq	%rcx, OBJ_GC_NEXT(%rsi)
+	movq	%rsi, SYM(gdpy_int_fl_head)(%rip)
+	incl	SYM(gdpy_int_fl_count)(%rip)
+.Lbinary_sub_push:
+	movl	FRAME_SP(%r12), %ecx
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+.Lbinary_sub_dealloc_a:
+	subq	$16, %rsp
+	movq	%rax, (%rsp)
+	movq	%rsi, 8(%rsp)
 	movq	%rdx, %rdi
 	call	SYM(gdpy_obj_dealloc)
-	movq	8(%rsp), %rax
-.Lbinary_sub_decb:
-	movq	(%rsp), %rsi
+	movq	(%rsp), %rax
+	movq	8(%rsp), %rsi
+	addq	$16, %rsp
 	subl	$1, OBJ_REFCOUNT(%rsi)
-	jnz	.Lbinary_sub_post
+	jnz	.Lbinary_sub_push
+	subq	$16, %rsp
 	movq	%rax, (%rsp)
 	movq	%rsi, %rdi
 	call	SYM(gdpy_obj_dealloc)
 	movq	(%rsp), %rax
-.Lbinary_sub_post:
+	addq	$16, %rsp
+	jmp	.Lbinary_sub_push
+
+.Lbinary_sub_dealloc_b:
+	subq	$16, %rsp
+	movq	%rax, (%rsp)
+	movq	%rsi, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	(%rsp), %rax
+	addq	$16, %rsp
+	jmp	.Lbinary_sub_push
+
+.Lbinary_sub_slow:
+	subq	$16, %rsp
+	movq	%rdx, 8(%rsp)
+	movq	%rsi, (%rsp)
+	movq	%r13, %rdi
+	call	SYM(gdpy_int_new)
+	movq	8(%rsp), %rdx
+	movq	(%rsp), %rsi
+	subl	$1, OBJ_REFCOUNT(%rdx)
+	jnz	.Lbinary_sub_slow_decb
+	movq	%rax, 8(%rsp)
+	movq	%rdx, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	8(%rsp), %rax
+.Lbinary_sub_slow_decb:
+	movq	(%rsp), %rsi
+	subl	$1, OBJ_REFCOUNT(%rsi)
+	jnz	.Lbinary_sub_slow_post
+	movq	%rax, (%rsp)
+	movq	%rsi, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	(%rsp), %rax
+.Lbinary_sub_slow_post:
 	addq	$16, %rsp
 	testq	%rax, %rax
 	jz	.Lbinary_sub_exc
-
 	movl	FRAME_SP(%r12), %ecx
 	movq	%rax, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
-
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
 
 .Lbinary_sub_fallback:
-	addq	$16, %rsp
 	jmp	.Lcold_fallback
 
 .Lbinary_sub_exc:

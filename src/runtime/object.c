@@ -46,10 +46,12 @@ struct gdpy_obj gdpy_ellipsis_singleton = {
 static struct gdpy_obj gc_dummy = { .gc_next = &gc_dummy, .gc_prev = &gc_dummy };
 size_t gdpy_gc_object_count = 0;
 
-/* Integer freelist — recycles INT objects to avoid malloc/free churn */
+/* Integer freelist — recycles INT objects to avoid malloc/free churn.
+ * Exposed as non-static globals so the asm dispatch loop can inline
+ * alloc/dealloc without a function call. */
 #define INT_FREELIST_CAP 4096
-static struct gdpy_obj *int_fl_head  = NULL;
-static int              int_fl_count = 0;
+struct gdpy_obj *gdpy_int_fl_head  = NULL;
+int              gdpy_int_fl_count = 0;
 
 /* ---------- allocation ----------------------------------------------- */
 
@@ -80,10 +82,10 @@ void gdpy_obj_dealloc(struct gdpy_obj *obj)
 
 	/* Integers are GC-untracked leaf objects — fast path via freelist */
 	if (obj->type == GDPY_T_INT) {
-		if (int_fl_count < INT_FREELIST_CAP) {
-			obj->gc_next = int_fl_head;
-			int_fl_head  = obj;
-			int_fl_count++;
+		if (gdpy_int_fl_count < INT_FREELIST_CAP) {
+			obj->gc_next = gdpy_int_fl_head;
+			gdpy_int_fl_head  = obj;
+			gdpy_int_fl_count++;
 		} else {
 			free(obj);
 		}
@@ -2271,11 +2273,11 @@ struct gdpy_obj *gdpy_int_new(int64_t value)
 		}
 	}
 	struct gdpy_obj *o;
-	if (int_fl_head) {
+	if (gdpy_int_fl_head) {
 		/* Recycle from freelist: only refcount needs reset */
-		o           = int_fl_head;
-		int_fl_head = o->gc_next;
-		int_fl_count--;
+		o           = gdpy_int_fl_head;
+		gdpy_int_fl_head = o->gc_next;
+		gdpy_int_fl_count--;
 		o->refcount = 1;
 	} else {
 		/* Fresh alloc: integers are not GC-tracked (leaf objects) */
