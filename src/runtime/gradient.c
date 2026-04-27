@@ -441,8 +441,35 @@ int fn(struct gdpy_vm *vm, struct gdpy_frame *f) { \
 	return GDPY_STEP_CONTINUE; \
 }
 
-BINOP(gdpy_op_binary_add,      GDPY_OP_BINARY_ADD)
-BINOP(gdpy_op_binary_sub,      GDPY_OP_BINARY_SUB)
+/* INT fast path: skip do_binary→ops dispatch for the common int+int case */
+int gdpy_op_binary_add(struct gdpy_vm *vm, struct gdpy_frame *f) {
+	struct gdpy_obj *b = gdpy_pop(f);
+	struct gdpy_obj *a = gdpy_pop(f);
+	struct gdpy_obj *r;
+	if (GDPY_LIKELY(a->type == GDPY_T_INT && b->type == GDPY_T_INT))
+		r = gdpy_int_new(a->v.i + b->v.i);
+	else
+		r = do_binary(vm, a, b, GDPY_OP_BINARY_ADD);
+	GDPY_DECREF(a); GDPY_DECREF(b);
+	if (!r) return GDPY_STEP_EXCEPTION;
+	gdpy_push(f, r);
+	return GDPY_STEP_CONTINUE;
+}
+
+int gdpy_op_binary_sub(struct gdpy_vm *vm, struct gdpy_frame *f) {
+	struct gdpy_obj *b = gdpy_pop(f);
+	struct gdpy_obj *a = gdpy_pop(f);
+	struct gdpy_obj *r;
+	if (GDPY_LIKELY(a->type == GDPY_T_INT && b->type == GDPY_T_INT))
+		r = gdpy_int_new(a->v.i - b->v.i);
+	else
+		r = do_binary(vm, a, b, GDPY_OP_BINARY_SUB);
+	GDPY_DECREF(a); GDPY_DECREF(b);
+	if (!r) return GDPY_STEP_EXCEPTION;
+	gdpy_push(f, r);
+	return GDPY_STEP_CONTINUE;
+}
+
 BINOP(gdpy_op_binary_mul,      GDPY_OP_BINARY_MUL)
 BINOP(gdpy_op_binary_div,      GDPY_OP_BINARY_DIV)
 BINOP(gdpy_op_binary_mod,      GDPY_OP_BINARY_MOD)
@@ -482,7 +509,24 @@ int gdpy_op_compare(struct gdpy_vm *vm, struct gdpy_frame *f, uint8_t opc)
 {
 	struct gdpy_obj *b = gdpy_pop(f);
 	struct gdpy_obj *a = gdpy_pop(f);
-	struct gdpy_obj *r = do_compare(vm, a, b, opc);
+	struct gdpy_obj *r;
+	/* INT ordering fast path: skip do_compare/ops dispatch */
+	if (GDPY_LIKELY(a->type == GDPY_T_INT && b->type == GDPY_T_INT)) {
+		bool res;
+		switch (opc) {
+		case GDPY_OP_COMPARE_EQ: res = a->v.i == b->v.i; break;
+		case GDPY_OP_COMPARE_NE: res = a->v.i != b->v.i; break;
+		case GDPY_OP_COMPARE_LT: res = a->v.i <  b->v.i; break;
+		case GDPY_OP_COMPARE_LE: res = a->v.i <= b->v.i; break;
+		case GDPY_OP_COMPARE_GT: res = a->v.i >  b->v.i; break;
+		case GDPY_OP_COMPARE_GE: res = a->v.i >= b->v.i; break;
+		default: goto slow;
+		}
+		r = gdpy_bool_new(res);
+	} else {
+slow:
+		r = do_compare(vm, a, b, opc);
+	}
 	GDPY_DECREF(a);
 	GDPY_DECREF(b);
 	if (!r)
