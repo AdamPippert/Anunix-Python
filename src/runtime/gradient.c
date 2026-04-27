@@ -273,15 +273,20 @@ int gdpy_op_load_const(struct gdpy_vm *vm GDPY_UNUSED, struct gdpy_frame *f,
 
 int gdpy_op_load_global(struct gdpy_vm *vm, struct gdpy_frame *f, uint32_t arg)
 {
-	const char *name = f->code->names[arg];
-	struct gdpy_obj *v = gdpy_dict_get_str(f->globals, name);
+	struct gdpy_obj *v;
+	if (f->code->name_objs) {
+		struct gdpy_obj *key = f->code->name_objs[arg];
+		v = gdpy_dict_get(f->globals, key);
+		if (!v) v = gdpy_dict_get(f->builtins, key);
+	} else {
+		const char *name = f->code->names[arg];
+		v = gdpy_dict_get_str(f->globals, name);
+		if (!v) v = gdpy_dict_get_str(f->builtins, name);
+	}
 	if (!v) {
-		v = gdpy_dict_get_str(f->builtins, name);
-		if (!v) {
-			gdpy_vm_set_exc(vm, "NameError",
-				"name '%s' is not defined", name);
-			return GDPY_STEP_EXCEPTION;
-		}
+		gdpy_vm_set_exc(vm, "NameError",
+			"name '%s' is not defined", f->code->names[arg]);
+		return GDPY_STEP_EXCEPTION;
 	}
 	gdpy_push(f, v);
 	return GDPY_STEP_CONTINUE;
@@ -291,7 +296,10 @@ int gdpy_op_store_global(struct gdpy_vm *vm GDPY_UNUSED, struct gdpy_frame *f,
 			 uint32_t arg)
 {
 	struct gdpy_obj *v = gdpy_pop(f);
-	gdpy_dict_set_str(f->globals, f->code->names[arg], v);
+	if (f->code->name_objs)
+		gdpy_dict_set(f->globals, f->code->name_objs[arg], v);
+	else
+		gdpy_dict_set_str(f->globals, f->code->names[arg], v);
 	GDPY_DECREF(v);
 	return GDPY_STEP_CONTINUE;
 }
