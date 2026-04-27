@@ -52,7 +52,9 @@
 .set OP_LOAD_CONST,    0x02
 .set OP_LOAD_GLOBAL,   0x03
 .set OP_BINARY_ADD,    0x10
+.set OP_BINARY_SUB,    0x11
 .set OP_COMPARE_LT,    0x22
+.set OP_COMPARE_LE,    0x23
 .set OP_POP_JUMP_IF_FALSE, 0x33
 .set OP_POP_TOP,       0x40
 .set OP_RETURN_VALUE,  0x53
@@ -150,6 +152,10 @@ SYM(gdpy_step_x86_64):
 	je	.Lop_pop_top
 	cmpb	$OP_RETURN_VALUE, %r15b
 	je	.Lop_return_value
+	cmpb	$OP_BINARY_SUB,   %r15b
+	je	.Lop_binary_sub
+	cmpb	$OP_COMPARE_LE,   %r15b
+	je	.Lop_compare_le
 	cmpb	$OP_HALT,         %r15b
 	je	.Lhalt
 	jmp	.Lcold_fallback		/* unrecognized opcode → C handles it */
@@ -233,6 +239,74 @@ SYM(gdpy_step_x86_64):
 	jmp	.Lepilogue
 
 /* ==================================================================
+ * BINARY_SUB (0x11) — pop a, b (both INT); push a-b.
+ * Identical structure to BINARY_ADD; uses subq instead of addq.
+ * ================================================================== */
+.Lop_binary_sub:
+	subq	$16, %rsp
+
+	movl	FRAME_SP(%r12), %eax
+	leal	-1(%rax), %ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %rsi	/* b = stack[sp-1] */
+	leal	-2(%rax), %ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %rdx	/* a = stack[sp-2] */
+
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rdx)
+	jne	.Lbinary_sub_fallback
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lbinary_sub_fallback
+
+	movq	OBJ_VAL(%rdx), %r13
+	subq	OBJ_VAL(%rsi), %r13		/* difference */
+
+	leal	-2(%rax), %eax
+	movl	%eax, FRAME_SP(%r12)
+
+	movq	%rdx, 8(%rsp)
+	movq	%rsi, (%rsp)
+
+	movq	%r13, %rdi
+	call	SYM(gdpy_int_new)
+
+	movq	8(%rsp), %rdx
+	movq	(%rsp), %rsi
+
+	subl	$1, OBJ_REFCOUNT(%rdx)
+	jnz	.Lbinary_sub_decb
+	movq	%rax, 8(%rsp)
+	movq	%rdx, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	8(%rsp), %rax
+.Lbinary_sub_decb:
+	movq	(%rsp), %rsi
+	subl	$1, OBJ_REFCOUNT(%rsi)
+	jnz	.Lbinary_sub_post
+	movq	%rax, (%rsp)
+	movq	%rsi, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	(%rsp), %rax
+.Lbinary_sub_post:
+	addq	$16, %rsp
+	testq	%rax, %rax
+	jz	.Lbinary_sub_exc
+
+	movl	FRAME_SP(%r12), %ecx
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+.Lbinary_sub_fallback:
+	addq	$16, %rsp
+	jmp	.Lcold_fallback
+
+.Lbinary_sub_exc:
+	movl	$STEP_EXCEPTION, %eax
+	jmp	.Lepilogue
+
+/* ==================================================================
  * COMPARE_LT (0x22) — pop a, b (both INT); push a<b as True/False.
  * Fast path: INT<INT using bool singletons (no allocation needed).
  * ================================================================== */
@@ -286,6 +360,60 @@ SYM(gdpy_step_x86_64):
 	jmp	.Ldispatch
 
 .Lcompare_lt_fallback:
+	addq	$16, %rsp
+	jmp	.Lcold_fallback
+
+/* ==================================================================
+ * COMPARE_LE (0x23) — pop a, b (both INT); push a<=b as True/False.
+ * Identical structure to COMPARE_LT; uses jle instead of jl.
+ * ================================================================== */
+.Lop_compare_le:
+	subq	$16, %rsp
+
+	movl	FRAME_SP(%r12), %eax
+	leal	-1(%rax), %ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %rsi	/* b */
+	leal	-2(%rax), %ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %rdx	/* a */
+
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rdx)
+	jne	.Lcompare_le_fallback
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lcompare_le_fallback
+
+	movq	OBJ_VAL(%rdx), %r13
+	cmpq	OBJ_VAL(%rsi), %r13
+	jle	.Lcompare_le_true		/* a <= b → true */
+	leaq	SYM(gdpy_false_singleton)(%rip), %r13
+	jmp	.Lcompare_le_got_result
+.Lcompare_le_true:
+	leaq	SYM(gdpy_true_singleton)(%rip), %r13
+.Lcompare_le_got_result:
+	incl	OBJ_REFCOUNT(%r13)
+
+	leal	-2(%rax), %ecx
+	movq	%r13, FRAME_STACK(%r12,%rcx,8)
+	leal	-1(%rax), %ecx
+	movl	%ecx, FRAME_SP(%r12)
+
+	movq	%rsi, (%rsp)
+	subl	$1, OBJ_REFCOUNT(%rdx)
+	jnz	.Lcompare_le_decb
+	movq	%rdx, %rdi
+	call	SYM(gdpy_obj_dealloc)
+.Lcompare_le_decb:
+	movq	(%rsp), %rsi
+	subl	$1, OBJ_REFCOUNT(%rsi)
+	jnz	.Lcompare_le_done
+	movq	%rsi, %rdi
+	call	SYM(gdpy_obj_dealloc)
+.Lcompare_le_done:
+	addq	$16, %rsp
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+.Lcompare_le_fallback:
 	addq	$16, %rsp
 	jmp	.Lcold_fallback
 
