@@ -97,8 +97,17 @@ void gdpy_frame_free(struct gdpy_frame *frame)
 	/* Drain remaining stack values */
 	while (frame->sp > 0)
 		GDPY_DECREF(frame->stack[--frame->sp]);
-	/* Release and null fast locals — only up to nvarnames, not all 512 */
-	int nlocals = frame->code ? frame->code->nvarnames : 0;
+	/* Release fast locals.  Function frames (CO_NEWLOCALS) use nvarnames.
+	 * Module frames use nnames — STORE_NAME now stores owned refs there. */
+	int nlocals;
+	if (!frame->code) {
+		nlocals = 0;
+	} else if (frame->code->flags & CO_NEWLOCALS) {
+		nlocals = frame->code->nvarnames;
+	} else {
+		nlocals = frame->code->nnames;
+		if (nlocals > GDPY_MAX_LOCALS) nlocals = GDPY_MAX_LOCALS;
+	}
 	for (int i = 0; i < nlocals; i++) {
 		GDPY_DECREF(frame->fastlocals[i]);
 		frame->fastlocals[i] = NULL;
