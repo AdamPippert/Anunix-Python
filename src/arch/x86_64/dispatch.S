@@ -41,7 +41,8 @@
 .set CODE_CODELEN,     56       /* size_t codelen */
 .set CODE_CONSTS,      64       /* struct gdpy_obj **consts */
 .set CODE_NAME_OBJS,   96       /* struct gdpy_obj **name_objs */
-.set CODE_NVARNAMES,   112      /* int nvarnames */
+.set CODE_GVCACHE,     104      /* struct gdpy_obj **gvcache (LOAD_GLOBAL cache) */
+.set CODE_NVARNAMES,   120      /* int nvarnames (shifted +8 by gvcache field) */
 
 /* ---- struct gdpy_obj offsets ------------------------------------------ */
 .set OBJ_TYPE,         0        /* gdpy_type_tag_t (int) */
@@ -727,10 +728,76 @@ SYM(gdpy_step_x86_64):
 	jnz	.Lepilogue
 	jmp	.Ldispatch
 
+/* ==================================================================
+ * LOAD_GLOBAL (0x03) — push value of a module-level name.
+ *
+ * Fast path (gvcache hit): the result of a previous lookup is cached as a
+ *   borrowed ref in code->gvcache[arg].  INCREF and push — no dict probe.
+ * Miss path: inline dict_get on globals then builtins; populate gvcache on
+ *   globals hit (not builtins, since builtins can be shadowed by globals).
+ * Slow path: no name_objs (unusual) or name not found (exception).
+ *
+ * %r13 holds the interned key across the two gdpy_dict_get calls.
+ * %r15 holds the name index across calls (used for gvcache store).
+ * ================================================================== */
 .Lop_load_global:
-	movl	1(%r14), %edx
+	movl	1(%r14), %r15d			/* r15 = name index */
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
+
+	movq	FRAME_CODE(%r12), %rcx
+
+	/* Check gvcache first: borrowed ref → owned INCREF, push. */
+	movq	CODE_GVCACHE(%rcx), %rax	/* rax = gvcache ptr (or NULL) */
+	testq	%rax, %rax
+	jz	.Lload_global_no_cache
+	movq	(%rax,%r15,8), %rax		/* rax = gvcache[arg] */
+	testq	%rax, %rax
+	jz	.Lload_global_cache_miss
+	incl	OBJ_REFCOUNT(%rax)
+	movl	FRAME_SP(%r12), %ecx
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+
+.Lload_global_no_cache:
+.Lload_global_cache_miss:
+	/* Look up via name_objs key, try globals then builtins. */
+	movq	FRAME_CODE(%r12), %rcx
+	movq	CODE_NAME_OBJS(%rcx), %rcx
+	testq	%rcx, %rcx
+	jz	.Lload_global_slow		/* no name_objs → C slow path */
+	movq	(%rcx,%r15,8), %r13		/* r13 = interned key (callee-saved) */
+	movq	FRAME_GLOBALS(%r12), %rdi
+	movq	%r13, %rsi
+	call	SYM(gdpy_dict_get)
+	testq	%rax, %rax
+	jz	.Lload_global_try_builtins
+
+	/* Globals hit — populate gvcache (borrowed: dict owns the ref). */
+	movq	FRAME_CODE(%r12), %rcx
+	movq	CODE_GVCACHE(%rcx), %rcx
+	testq	%rcx, %rcx
+	jz	.Lload_global_push
+	movq	%rax, (%rcx,%r15,8)		/* gvcache[arg] = value */
+	jmp	.Lload_global_push
+
+.Lload_global_try_builtins:
+	movq	FRAME_BUILTINS(%r12), %rdi
+	movq	%r13, %rsi
+	call	SYM(gdpy_dict_get)
+	testq	%rax, %rax
+	jz	.Lload_global_slow		/* not found → exception */
+	/* Builtins hit — don't cache (can be shadowed by globals later). */
+
+.Lload_global_push:
+	movl	FRAME_SP(%r12), %ecx
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+
+.Lload_global_slow:
+	movl	%r15d, %edx
 	movq	%rbx, %rdi
 	movq	%r12, %rsi
 	call	SYM(gdpy_op_load_global)

@@ -296,6 +296,9 @@ int gdpy_op_store_global(struct gdpy_vm *vm GDPY_UNUSED, struct gdpy_frame *f,
 			 uint32_t arg)
 {
 	struct gdpy_obj *v = gdpy_pop(f);
+	/* Invalidate LOAD_GLOBAL cache before the dict changes. */
+	if (f->code->gvcache && arg < (uint32_t)f->code->nnames)
+		f->code->gvcache[arg] = NULL;
 	if (f->code->name_objs)
 		gdpy_dict_set(f->globals, f->code->name_objs[arg], v);
 	else

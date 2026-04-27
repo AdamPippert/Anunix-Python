@@ -183,6 +183,7 @@ struct gdpy_code {
 	char		**names;
 	int		  nnames;
 	struct gdpy_obj	**name_objs;	/* pre-interned string objects for names[] */
+	struct gdpy_obj	**gvcache;	/* borrowed: per-name global value cache for LOAD_GLOBAL */
 
 	/* Local variable names */
 	char		**varnames;

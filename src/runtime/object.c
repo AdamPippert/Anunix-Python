@@ -2132,6 +2132,7 @@ static void code_dealloc(struct gdpy_obj *a)
 			if (c->name_objs[i]) GDPY_DECREF(c->name_objs[i]);
 		free(c->name_objs);
 	}
+	free(c->gvcache);  /* borrowed refs — no DECREF needed */
 	for (int i = 0; i < c->nvarnames; i++)
 		free(c->varnames[i]);
 	free(c->varnames);
@@ -2151,6 +2152,8 @@ void gdpy_code_intern_names(struct gdpy_code *c)
 	if (!c->name_objs) return;
 	for (int i = 0; i < c->nnames; i++)
 		c->name_objs[i] = gdpy_str_intern(c->names[i], strlen(c->names[i]));
+	/* Allocate global value cache (borrowed refs — filled lazily by LOAD_GLOBAL). */
+	c->gvcache = calloc((size_t)c->nnames, sizeof(*c->gvcache));
 }
 
 const struct gdpy_type_ops gdpy_code_ops = {
