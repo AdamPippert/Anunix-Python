@@ -116,20 +116,23 @@ SYM(gdpy_step_x86_64):
 	cmpq	%rdx, %r14		/* pc >= end? */
 	jae	.Lhalt			/* yes → HALT */
 
+/*
+ * .Ldispatch — inner dispatch loop entry.
+ *
+ * Jumped to directly from each hot handler after advancing PC (instead of
+ * returning to gdpy_eval for another call).  This eliminates the per-opcode
+ * function call overhead (5 push + 5 pop + call/ret ≈ 15 cycles each).
+ *
+ * .Lcold_fallback re-enters here on STEP_CONTINUE so the C-dispatch path
+ * also stays inside the inner loop.  The function only returns to gdpy_eval
+ * for terminal results: STEP_RETURN, STEP_HALT, STEP_EXCEPTION, STEP_YIELD.
+ */
+.Ldispatch:
 	/* Fetch opcode byte (zero-extended to 64-bit for SIB addressing). */
 	movzbq	(%r14), %r15		/* opcode */
 
 	/*
 	 * The gradient-descent ordered CMP chain.
-	 *
-	 * This is the "bash if statement" model in x86_64 assembly.
-	 * Each cmpb+je pair is one test.  Opcodes are ordered by expected
-	 * execution frequency so the most common ones match earliest,
-	 * minimising the average number of comparisons per step.
-	 *
-	 * After GDPY_GD_WARMUP_STEPS steps, gdpy_gd_resort() re-orders the
-	 * C if-chain in gradient.c; the assembly here represents the static
-	 * prior based on typical Python workloads.
 	 */
 	cmpb	$OP_LOAD_FAST,    %r15b
 	je	.Lop_load_fast
@@ -149,7 +152,7 @@ SYM(gdpy_step_x86_64):
 	je	.Lop_return_value
 	cmpb	$OP_HALT,         %r15b
 	je	.Lhalt
-	jmp	.Lcold_fallback		/* no match — C handles it */
+	jmp	.Lcold_fallback		/* unrecognized opcode → C handles it */
 
 /* ==================================================================
  * BINARY_ADD (0x10) — pop a, b (both INT); push a+b.
@@ -221,8 +224,7 @@ SYM(gdpy_step_x86_64):
 	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
-	xorl	%eax, %eax
-	jmp	.Lepilogue
+	jmp	.Ldispatch
 
 .Lbinary_add_fallback:
 	addq	$16, %rsp
@@ -285,8 +287,7 @@ SYM(gdpy_step_x86_64):
 	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
-	xorl	%eax, %eax
-	jmp	.Lepilogue
+	jmp	.Ldispatch
 
 .Lcompare_lt_fallback:
 	addq	$16, %rsp
@@ -319,11 +320,12 @@ SYM(gdpy_step_x86_64):
 	cmpq	$0, OBJ_VAL(%rsi)
 	jne	.Lpop_jif_taken
 
-	/* False: set PC = code->code + arg. */
+	/* False: set PC = code->code + arg (absolute jump). */
 	movq	FRAME_CODE(%r12), %rcx
 	movq	CODE_BYTECODE(%rcx), %rcx
 	addq	%r8, %rcx
 	movq	%rcx, FRAME_PC(%r12)
+	movq	%rcx, %r14			/* keep %r14 in sync for inner loop */
 	jmp	.Lpop_jif_done
 
 .Lpop_jif_taken:
@@ -334,8 +336,7 @@ SYM(gdpy_step_x86_64):
 .Lpop_jif_done:
 	incq	VM_OP_FREQ(%rbx,%r15,8)
 	incq	VM_TOTAL_STEPS(%rbx)
-	xorl	%eax, %eax
-	jmp	.Lepilogue
+	jmp	.Ldispatch
 
 	/* ---- Cold fallback: call the C dispatch for everything else ------ */
 	/* frame->pc has NOT been modified — gdpy_step() re-reads it and
@@ -344,8 +345,12 @@ SYM(gdpy_step_x86_64):
 	movq	%rbx, %rdi
 	movq	%r12, %rsi
 	call	SYM(gdpy_step)		/* C does profile update + dispatch */
-	/* Return value in %eax; skip our own PC update. */
-	jmp	.Lepilogue
+	/* STEP_CONTINUE (0) → reload PC and re-dispatch without returning.
+	 * Any other result (RETURN/EXCEPTION/HALT/YIELD) → exit to gdpy_eval. */
+	testl	%eax, %eax
+	jnz	.Lepilogue
+	movq	FRAME_PC(%r12), %r14	/* reload PC: gdpy_step advanced it */
+	jmp	.Ldispatch
 
 /* ==================================================================
  * LOAD_FAST (0x00) — push fastlocals[arg] onto the value stack.
@@ -374,14 +379,12 @@ SYM(gdpy_step_x86_64):
 	movq	%rdx, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
 
-	/* Update gradient profile and advance PC. */
+	/* Update gradient profile and advance PC, then re-dispatch. */
 	incq	VM_OP_FREQ(%rbx,%r15,8)
 	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
-
-	xorl	%eax, %eax		/* STEP_CONTINUE */
-	jmp	.Lepilogue
+	jmp	.Ldispatch
 
 /* ==================================================================
  * STORE_FAST (0x01) — pop TOS and store into fastlocals[arg].
@@ -414,8 +417,7 @@ SYM(gdpy_step_x86_64):
 	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
-	xorl	%eax, %eax
-	jmp	.Lepilogue
+	jmp	.Ldispatch
 
 /* ==================================================================
  * LOAD_CONST (0x02) — push code->consts[arg] onto the value stack.
@@ -438,8 +440,7 @@ SYM(gdpy_step_x86_64):
 	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
-	xorl	%eax, %eax
-	jmp	.Lepilogue
+	jmp	.Ldispatch
 
 /* ==================================================================
  * POP_TOP (0x40) — pop and DECREF TOS.
@@ -462,8 +463,7 @@ SYM(gdpy_step_x86_64):
 	incq	VM_TOTAL_STEPS(%rbx)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
-	xorl	%eax, %eax
-	jmp	.Lepilogue
+	jmp	.Ldispatch
 
 /* ==================================================================
  * RETURN_VALUE (0x53) — signal return to the eval loop.
