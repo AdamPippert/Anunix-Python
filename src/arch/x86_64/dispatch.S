@@ -24,23 +24,24 @@
  */
 
 /* ---- struct gdpy_frame offsets ---------------------------------------- */
+.set FRAME_BACK,       0        /* struct gdpy_frame *back */
 .set FRAME_CODE,       8
 .set FRAME_PC,         16
+.set FRAME_GLOBALS,    24       /* struct gdpy_obj *globals */
+.set FRAME_LOCALS,     32       /* struct gdpy_obj *locals */
+.set FRAME_BUILTINS,   40       /* struct gdpy_obj *builtins */
 .set FRAME_STACK,      48       /* stack[0] at this offset */
 .set FRAME_SP,         16432    /* int sp */
 .set FRAME_FASTLOCALS, 16440    /* fastlocals[0] */
 
 /* ---- struct gdpy_code offsets ----------------------------------------- */
+.set CODE_ARGCOUNT,    20       /* int argcount */
+.set CODE_FLAGS,       40       /* int flags (CO_* bits) */
 .set CODE_BYTECODE,    48       /* uint8_t *code */
 .set CODE_CODELEN,     56       /* size_t codelen */
 .set CODE_CONSTS,      64       /* struct gdpy_obj **consts */
-.set CODE_NVARNAMES,   104      /* int nvarnames */
 .set CODE_NAME_OBJS,   96       /* struct gdpy_obj **name_objs */
-
-/* ---- struct gdpy_frame offsets (additional) ---------------------------- */
-.set FRAME_GLOBALS,    24       /* struct gdpy_obj *globals */
-.set FRAME_LOCALS,     32       /* struct gdpy_obj *locals */
-.set FRAME_BUILTINS,   40       /* struct gdpy_obj *builtins */
+.set CODE_NVARNAMES,   112      /* int nvarnames */
 
 /* ---- struct gdpy_obj offsets ------------------------------------------ */
 .set OBJ_TYPE,         0        /* gdpy_type_tag_t (int) */
@@ -49,6 +50,7 @@
 .set OBJ_VAL,          32       /* union v (v.i = int64, v.f = double, …) */
 
 /* ---- struct gdpy_vm offsets ------------------------------------------- */
+.set VM_FRAME,         0        /* struct gdpy_frame *frame */
 .set VM_OP_FREQ,       56       /* uint64_t op_freq[256] */
 .set VM_TOTAL_STEPS,   2104     /* uint64_t total_steps */
 
@@ -69,6 +71,16 @@
 /* ---- GDPy type tags (must match gdpy/object.h) ------------------------- */
 .set GDPY_T_BOOL,      1
 .set GDPY_T_INT,       2
+.set GDPY_T_FUNCTION,  10
+
+/*
+ * CO_BAD_FLAGS — code flags that make a function ineligible for the asm
+ * fast-call path.  CO_OPTIMIZED (1) and CO_NEWLOCALS (2) are fine: they just
+ * mean the function uses fastlocals (which is exactly what our path expects).
+ * CO_VARARGS (4), CO_VARKEYWORDS (8), CO_GENERATOR (0x20),
+ * CO_COROUTINE (0x100), CO_ASYNC_GENERATOR (0x200) all need the C slow path.
+ */
+.set CO_BAD_FLAGS,     0x032C
 
 /* ---- Step result codes ------------------------------------------------- */
 .set STEP_CONTINUE,    0
@@ -102,11 +114,13 @@
 /* gdpy_step_x86_64 — execute one bytecode instruction (the gradient step). */
 /* ------------------------------------------------------------------------ */
 SYM(gdpy_step_x86_64):
-	/* Prologue: save callee-saved registers.
-	 * After these 5 pushes (+ return address = 6 × 8 = 48 bytes),
-	 * %rsp is 16-byte aligned — required before any nested call.  */
+	/*
+	 * Prologue: save callee-saved registers.
+	 * %rbp holds entry_frame (the frame gdpy_step_x86_64 was called with)
+	 * so RETURN_VALUE can distinguish "exit to C" from "switch to parent".
+	 * After 5 pushes + return address = 48 bytes, %rsp is 16-byte aligned.
+	 */
 	pushq	%rbp
-	movq	%rsp, %rbp
 	pushq	%rbx
 	pushq	%r12
 	pushq	%r14
@@ -114,6 +128,7 @@ SYM(gdpy_step_x86_64):
 
 	movq	%rdi, %rbx		/* vm */
 	movq	%rsi, %r12		/* frame */
+	movq	%rsi, %rbp		/* entry_frame — never changes */
 
 	/* Load and bounds-check PC. */
 	movq	FRAME_PC(%r12), %r14	/* pc */
@@ -601,12 +616,110 @@ SYM(gdpy_step_x86_64):
 
 /* ==================================================================
  * CALL (0x50) — call a callable with argc positional args.
- * Warm handler: bypasses gdpy_step wrapper, calls gdpy_op_call directly.
+ *
+ * Fast path: Python function with no bad flags, no closures, argc==argcount.
+ *   Builds the child frame in asm, copies args, switches %r12 to the child,
+ *   and continues in the inner dispatch loop — no C eval layer.
+ * Slow path: falls back to gdpy_op_call for everything else.
+ *
+ * Stack layout: [callable | NULL | arg0 .. argN]  sp points past argN.
+ *   callable = stack[sp - argc - 2]
+ *   NULL     = stack[sp - argc - 1]   (sentinel, no DECREF needed)
+ *   args     = stack[sp - argc .. sp-1]
+ *
+ * Register use during fast path:
+ *   %r13 = callable (callee-saved, survives calls to gdpy_frame_new/dealloc)
+ *   %r14 = new_frame temporarily (restored to new frame's PC before dispatch)
+ *   %r15 = argc (callee-saved, used by .Lcall_slow if fast path bails)
  * ================================================================== */
 .Lop_call:
-	movl	1(%r14), %edx
-	addq	$INSN_SIZE, %r14
+	movl	1(%r14), %r15d			/* r15 = argc */
+	addq	$INSN_SIZE, %r14		/* advance PC (once for both paths) */
 	movq	%r14, FRAME_PC(%r12)
+
+	/* callable = stack[sp - argc - 2] */
+	movl	FRAME_SP(%r12), %ecx		/* ecx = sp */
+	subl	%r15d, %ecx
+	subl	$2, %ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %r13	/* r13 = callable */
+
+	/* Must be a Python function. */
+	cmpl	$GDPY_T_FUNCTION, OBJ_TYPE(%r13)
+	jne	.Lcall_slow
+
+	/* fn = callable->v.func */
+	movq	OBJ_VAL(%r13), %rax		/* rax = gdpy_func* */
+
+	/* code must be non-NULL. */
+	movq	0(%rax), %rsi			/* rsi = code */
+	testq	%rsi, %rsi
+	jz	.Lcall_slow
+
+	/* No bad flags (varargs, varkeywords, generator, coroutine, …). */
+	movl	CODE_FLAGS(%rsi), %edx
+	andl	$CO_BAD_FLAGS, %edx
+	testl	%edx, %edx
+	jnz	.Lcall_slow
+
+	/* argc must equal argcount (all params filled positionally). */
+	movl	CODE_ARGCOUNT(%rsi), %edx
+	cmpl	%edx, %r15d
+	jne	.Lcall_slow
+
+	/* No closures. */
+	movl	40(%rax), %edx			/* fn->nclosure */
+	testl	%edx, %edx
+	jnz	.Lcall_slow
+
+	/* globals = fn->globals */
+	movq	8(%rax), %rdx			/* rdx = fn->globals */
+
+	/* gdpy_frame_new(vm, code, globals, NULL) — rsi=code already set */
+	movq	%rbx, %rdi
+	xorl	%ecx, %ecx			/* locals = NULL */
+	call	SYM(gdpy_frame_new)
+	testq	%rax, %rax
+	jz	.Lcall_slow			/* OOM: fall back (PC already advanced) */
+
+	movq	%rax, %r14			/* r14 = new_frame (temporary) */
+
+	/* Transfer args: stack[sp-argc..sp-1] → new_frame->fastlocals[0..argc-1].
+	 * No INCREF/DECREF — ownership moves from parent stack to fastlocals. */
+	movl	FRAME_SP(%r12), %ecx
+	subl	%r15d, %ecx			/* ecx = index of first arg */
+	xorl	%edx, %edx			/* edx = dest index i = 0 */
+.Lcopy_args:
+	cmpl	%r15d, %edx
+	jge	.Lcopy_done
+	movq	FRAME_STACK(%r12,%rcx,8), %rsi
+	movq	%rsi, FRAME_FASTLOCALS(%r14,%rdx,8)
+	incl	%ecx
+	incl	%edx
+	jmp	.Lcopy_args
+.Lcopy_done:
+	/* Pop callable + NULL + args from parent stack. */
+	movl	FRAME_SP(%r12), %ecx
+	subl	%r15d, %ecx
+	subl	$2, %ecx
+	movl	%ecx, FRAME_SP(%r12)
+
+	/* vm->frame = new_frame. */
+	movq	%r14, VM_FRAME(%rbx)
+
+	/* DECREF callable (r13 callee-saved, survived gdpy_frame_new). */
+	subl	$1, OBJ_REFCOUNT(%r13)
+	jnz	.Lcall_fast_enter
+	movq	%r13, %rdi
+	call	SYM(gdpy_obj_dealloc)
+
+.Lcall_fast_enter:
+	movq	%r14, %r12			/* switch current frame to child */
+	movq	FRAME_PC(%r12), %r14		/* PC = start of called function */
+	jmp	.Ldispatch
+
+	/* Slow path — PC already advanced; gdpy_op_call reads FRAME_PC. */
+.Lcall_slow:
+	movl	%r15d, %edx
 	movq	%rbx, %rdi
 	movq	%r12, %rsi
 	call	SYM(gdpy_op_call)
@@ -785,10 +898,42 @@ SYM(gdpy_step_x86_64):
 	jmp	.Ldispatch
 
 /* ==================================================================
- * RETURN_VALUE (0x53) — signal return to the eval loop.
- * The return value is left on the stack; gdpy_eval() pops it.
+ * RETURN_VALUE (0x53).
+ *
+ * Fast path (r12 != rbp): we're in a frame created by the asm CALL fast path.
+ *   Pop retval, free the current frame, switch r12 to parent, push retval,
+ *   continue dispatch — no C eval layer involved.
+ * Slow path (r12 == rbp): exit to C as usual.
  * ================================================================== */
 .Lop_return_value:
+	cmpq	%rbp, %r12
+	je	.Lreturn_to_c
+	movq	FRAME_BACK(%r12), %r15		/* r15 = parent frame */
+	testq	%r15, %r15
+	jz	.Lreturn_to_c
+
+	/* Pop retval — ownership transfers from stack to r13. */
+	movl	FRAME_SP(%r12), %ecx
+	decl	%ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %r13
+	movl	%ecx, FRAME_SP(%r12)
+
+	/* Free current (child) frame — goes to frame pool. */
+	movq	%r12, %rdi
+	call	SYM(gdpy_frame_free)
+
+	/* Switch to parent. */
+	movq	%r15, %r12
+	movq	%r12, VM_FRAME(%rbx)
+	movq	FRAME_PC(%r12), %r14
+
+	/* Push retval onto parent's stack. */
+	movl	FRAME_SP(%r12), %ecx
+	movq	%r13, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+
+.Lreturn_to_c:
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	movl	$STEP_RETURN, %eax
@@ -802,7 +947,35 @@ SYM(gdpy_step_x86_64):
 	/* Fall through to epilogue (no PC advance for HALT). */
 
 /* ---- Epilogue --------------------------------------------------------- */
+/*
+ * .Lepilogue — return to C (gdpy_eval).
+ *
+ * If we're returning STEP_EXCEPTION and r12 is a nested asm frame (fast-CALL
+ * path), we must unwind all asm-managed child frames back to the entry frame
+ * (rbp) before handing control to C.  gdpy_eval will then free the entry frame.
+ *
+ * For STEP_RETURN and STEP_HALT, r12 must already be the entry frame — fast
+ * RETURN_VALUE handles the frame switch, so STEP_RETURN only fires when r12==rbp.
+ */
 .Lepilogue:
+	cmpl	$STEP_EXCEPTION, %eax
+	jne	.Lepilogue_exit
+	cmpq	%rbp, %r12
+	je	.Lepilogue_exit
+.Lunwind_loop:
+	cmpq	%rbp, %r12
+	je	.Lunwind_done
+	movq	FRAME_BACK(%r12), %r15
+	testq	%r15, %r15
+	jz	.Lunwind_done
+	movq	%r12, %rdi
+	call	SYM(gdpy_frame_free)
+	movq	%r15, %r12
+	jmp	.Lunwind_loop
+.Lunwind_done:
+	movq	%r12, VM_FRAME(%rbx)
+	movl	$STEP_EXCEPTION, %eax
+.Lepilogue_exit:
 	popq	%r15
 	popq	%r14
 	popq	%r12
