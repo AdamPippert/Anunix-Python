@@ -475,15 +475,19 @@ SYM(gdpy_step_x86_64):
 
 /* ==================================================================
  * COMPARE_LT (0x22) — pop a, b (both INT); push a<b as True/False.
- * Fast path: INT<INT using bool singletons (no allocation needed).
+ *
+ * Peephole fusion: if the next opcode is POP_JUMP_IF_FALSE, consume
+ * both instructions in one handler — eliminates 1 dispatch, 1 bool
+ * INCREF/DECREF, and 1 stack push/pop per loop iteration / fib call.
+ *
+ * Fast path for fused case uses no stack save area: optimistic inline
+ * DECREF (jnz skip) avoids subq/addq for the common no-dealloc case.
  * ================================================================== */
 .Lop_compare_lt:
-	subq	$16, %rsp
-
 	movl	FRAME_SP(%r12), %eax
-	leal	-1(%rax), %ecx
+	leal	-1(%eax), %ecx
 	movq	FRAME_STACK(%r12,%rcx,8), %rsi	/* b */
-	leal	-2(%rax), %ecx
+	leal	-2(%eax), %ecx
 	movq	FRAME_STACK(%r12,%rcx,8), %rdx	/* a */
 
 	cmpl	$GDPY_T_INT, OBJ_TYPE(%rdx)
@@ -491,56 +495,108 @@ SYM(gdpy_step_x86_64):
 	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
 	jne	.Lcompare_lt_fallback
 
-	/* Compare a->v.i < b->v.i. */
 	movq	OBJ_VAL(%rdx), %r13
-	cmpq	OBJ_VAL(%rsi), %r13
-	jl	.Lcompare_lt_true
-	leaq	SYM(gdpy_false_singleton)(%rip), %r13
-	jmp	.Lcompare_lt_got_result
-.Lcompare_lt_true:
-	leaq	SYM(gdpy_true_singleton)(%rip), %r13
-.Lcompare_lt_got_result:
-	incl	OBJ_REFCOUNT(%r13)		/* INCREF result singleton */
+	cmpq	OBJ_VAL(%rsi), %r13		/* a <? b */
+	setl	%r13b				/* r13b = 1 if a<b, 0 otherwise */
 
-	/* Store result at stack[sp-2], update sp = sp-1. */
-	leal	-2(%rax), %ecx
-	movq	%r13, FRAME_STACK(%r12,%rcx,8)
-	leal	-1(%rax), %ecx
-	movl	%ecx, FRAME_SP(%r12)
-
-	/* DECREF a (%rdx) and b (%rsi). Save b in save area across dealloc. */
-	movq	%rsi, (%rsp)
-	subl	$1, OBJ_REFCOUNT(%rdx)
-	jnz	.Lcompare_lt_decb
-	movq	%rdx, %rdi
-	call	SYM(gdpy_obj_dealloc)
-.Lcompare_lt_decb:
-	movq	(%rsp), %rsi			/* reload b (dealloc may clobber regs) */
-	subl	$1, OBJ_REFCOUNT(%rsi)
-	jnz	.Lcompare_lt_done
-	movq	%rsi, %rdi
-	call	SYM(gdpy_obj_dealloc)
-.Lcompare_lt_done:
-	addq	$16, %rsp
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
+
+	/* Peek ahead: is the next opcode POP_JUMP_IF_FALSE? */
+	movzbl	0(%r14), %ecx
+	cmpl	$OP_POP_JUMP_IF_FALSE, %ecx
+	je	.Lcmp_lt_fused
+
+	/* Non-fused: push True/False bool singleton. */
+	testb	%r13b, %r13b
+	jz	.Lcmp_lt_push_false
+	leaq	SYM(gdpy_true_singleton)(%rip), %r13
+	jmp	.Lcmp_lt_got_bool
+.Lcmp_lt_push_false:
+	leaq	SYM(gdpy_false_singleton)(%rip), %r13
+.Lcmp_lt_got_bool:
+	incl	OBJ_REFCOUNT(%r13)
+	leal	-2(%eax), %ecx
+	movq	%r13, FRAME_STACK(%r12,%rcx,8)
+	leal	-1(%eax), %ecx
+	movl	%ecx, FRAME_SP(%r12)
+	subq	$16, %rsp
+	movq	%rsi, (%rsp)
+	subl	$1, OBJ_REFCOUNT(%rdx)
+	jnz	.Lcmp_lt_nf_decb
+	movq	%rdx, %rdi
+	call	SYM(gdpy_obj_dealloc)
+.Lcmp_lt_nf_decb:
+	movq	(%rsp), %rsi
+	subl	$1, OBJ_REFCOUNT(%rsi)
+	jnz	.Lcmp_lt_nf_done
+	movq	%rsi, %rdi
+	call	SYM(gdpy_obj_dealloc)
+.Lcmp_lt_nf_done:
+	addq	$16, %rsp
 	jmp	.Ldispatch
 
-.Lcompare_lt_fallback:
+.Lcmp_lt_fused:
+	/* Fused COMPARE_LT + POP_JUMP_IF_FALSE.
+	 * r13b = condition (1=true/a<b, 0=false/a>=b).
+	 * r14 points at POP_JUMP_IF_FALSE opcode. */
+	movl	1(%r14), %r8d			/* r8 = POP_JUMP abs target */
+	addq	$INSN_SIZE, %r14		/* advance past POP_JUMP */
+	movq	%r14, FRAME_PC(%r12)
+	leal	-2(%eax), %ecx
+	movl	%ecx, FRAME_SP(%r12)		/* sp -= 2 (no bool pushed) */
+	/* Optimistic inline DECREF — no stack save area for the common case
+	 * (loop/fib inputs always have refcount >1 at this point). */
+	movq	%rsi, %r15			/* r15 = b (callee-saved for dealloc) */
+	subl	$1, OBJ_REFCOUNT(%rdx)		/* DECREF a */
+	jz	.Lcmp_lt_fused_da
+	subl	$1, OBJ_REFCOUNT(%r15)		/* DECREF b */
+	jz	.Lcmp_lt_fused_db
+.Lcmp_lt_fused_branch:
+	testb	%r13b, %r13b
+	jnz	.Ldispatch			/* true: don't jump */
+	movq	FRAME_CODE(%r12), %rcx
+	movq	CODE_BYTECODE(%rcx), %rcx
+	addq	%r8, %rcx
+	movq	%rcx, FRAME_PC(%r12)
+	movq	%rcx, %r14
+	jmp	.Ldispatch
+
+.Lcmp_lt_fused_da:
+	subq	$16, %rsp
+	movl	%r8d, (%rsp)
+	movq	%rdx, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	subl	$1, OBJ_REFCOUNT(%r15)
+	jnz	.Lcmp_lt_fused_da_done
+	movq	%r15, %rdi
+	call	SYM(gdpy_obj_dealloc)
+.Lcmp_lt_fused_da_done:
+	movl	(%rsp), %r8d
 	addq	$16, %rsp
+	jmp	.Lcmp_lt_fused_branch
+
+.Lcmp_lt_fused_db:
+	subq	$16, %rsp
+	movl	%r8d, (%rsp)
+	movq	%r15, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movl	(%rsp), %r8d
+	addq	$16, %rsp
+	jmp	.Lcmp_lt_fused_branch
+
+.Lcompare_lt_fallback:
 	jmp	.Lcold_fallback
 
 /* ==================================================================
  * COMPARE_LE (0x23) — pop a, b (both INT); push a<=b as True/False.
- * Identical structure to COMPARE_LT; uses jle instead of jl.
+ * Same fusion with POP_JUMP_IF_FALSE as COMPARE_LT above.
  * ================================================================== */
 .Lop_compare_le:
-	subq	$16, %rsp
-
 	movl	FRAME_SP(%r12), %eax
-	leal	-1(%rax), %ecx
+	leal	-1(%eax), %ecx
 	movq	FRAME_STACK(%r12,%rcx,8), %rsi	/* b */
-	leal	-2(%rax), %ecx
+	leal	-2(%eax), %ecx
 	movq	FRAME_STACK(%r12,%rcx,8), %rdx	/* a */
 
 	cmpl	$GDPY_T_INT, OBJ_TYPE(%rdx)
@@ -549,39 +605,90 @@ SYM(gdpy_step_x86_64):
 	jne	.Lcompare_le_fallback
 
 	movq	OBJ_VAL(%rdx), %r13
-	cmpq	OBJ_VAL(%rsi), %r13
-	jle	.Lcompare_le_true		/* a <= b → true */
-	leaq	SYM(gdpy_false_singleton)(%rip), %r13
-	jmp	.Lcompare_le_got_result
-.Lcompare_le_true:
-	leaq	SYM(gdpy_true_singleton)(%rip), %r13
-.Lcompare_le_got_result:
-	incl	OBJ_REFCOUNT(%r13)
+	cmpq	OBJ_VAL(%rsi), %r13		/* a <=? b */
+	setle	%r13b				/* r13b = 1 if a<=b, 0 otherwise */
 
-	leal	-2(%rax), %ecx
-	movq	%r13, FRAME_STACK(%r12,%rcx,8)
-	leal	-1(%rax), %ecx
-	movl	%ecx, FRAME_SP(%r12)
-
-	movq	%rsi, (%rsp)
-	subl	$1, OBJ_REFCOUNT(%rdx)
-	jnz	.Lcompare_le_decb
-	movq	%rdx, %rdi
-	call	SYM(gdpy_obj_dealloc)
-.Lcompare_le_decb:
-	movq	(%rsp), %rsi
-	subl	$1, OBJ_REFCOUNT(%rsi)
-	jnz	.Lcompare_le_done
-	movq	%rsi, %rdi
-	call	SYM(gdpy_obj_dealloc)
-.Lcompare_le_done:
-	addq	$16, %rsp
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
+
+	movzbl	0(%r14), %ecx
+	cmpl	$OP_POP_JUMP_IF_FALSE, %ecx
+	je	.Lcmp_le_fused
+
+	/* Non-fused: push True/False bool singleton. */
+	testb	%r13b, %r13b
+	jz	.Lcmp_le_push_false
+	leaq	SYM(gdpy_true_singleton)(%rip), %r13
+	jmp	.Lcmp_le_got_bool
+.Lcmp_le_push_false:
+	leaq	SYM(gdpy_false_singleton)(%rip), %r13
+.Lcmp_le_got_bool:
+	incl	OBJ_REFCOUNT(%r13)
+	leal	-2(%eax), %ecx
+	movq	%r13, FRAME_STACK(%r12,%rcx,8)
+	leal	-1(%eax), %ecx
+	movl	%ecx, FRAME_SP(%r12)
+	subq	$16, %rsp
+	movq	%rsi, (%rsp)
+	subl	$1, OBJ_REFCOUNT(%rdx)
+	jnz	.Lcmp_le_nf_decb
+	movq	%rdx, %rdi
+	call	SYM(gdpy_obj_dealloc)
+.Lcmp_le_nf_decb:
+	movq	(%rsp), %rsi
+	subl	$1, OBJ_REFCOUNT(%rsi)
+	jnz	.Lcmp_le_nf_done
+	movq	%rsi, %rdi
+	call	SYM(gdpy_obj_dealloc)
+.Lcmp_le_nf_done:
+	addq	$16, %rsp
 	jmp	.Ldispatch
 
-.Lcompare_le_fallback:
+.Lcmp_le_fused:
+	movl	1(%r14), %r8d
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	leal	-2(%eax), %ecx
+	movl	%ecx, FRAME_SP(%r12)
+	movq	%rsi, %r15
+	subl	$1, OBJ_REFCOUNT(%rdx)
+	jz	.Lcmp_le_fused_da
+	subl	$1, OBJ_REFCOUNT(%r15)
+	jz	.Lcmp_le_fused_db
+.Lcmp_le_fused_branch:
+	testb	%r13b, %r13b
+	jnz	.Ldispatch
+	movq	FRAME_CODE(%r12), %rcx
+	movq	CODE_BYTECODE(%rcx), %rcx
+	addq	%r8, %rcx
+	movq	%rcx, FRAME_PC(%r12)
+	movq	%rcx, %r14
+	jmp	.Ldispatch
+
+.Lcmp_le_fused_da:
+	subq	$16, %rsp
+	movl	%r8d, (%rsp)
+	movq	%rdx, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	subl	$1, OBJ_REFCOUNT(%r15)
+	jnz	.Lcmp_le_fused_da_done
+	movq	%r15, %rdi
+	call	SYM(gdpy_obj_dealloc)
+.Lcmp_le_fused_da_done:
+	movl	(%rsp), %r8d
 	addq	$16, %rsp
+	jmp	.Lcmp_le_fused_branch
+
+.Lcmp_le_fused_db:
+	subq	$16, %rsp
+	movl	%r8d, (%rsp)
+	movq	%r15, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movl	(%rsp), %r8d
+	addq	$16, %rsp
+	jmp	.Lcmp_le_fused_branch
+
+.Lcompare_le_fallback:
 	jmp	.Lcold_fallback
 
 /* ==================================================================
