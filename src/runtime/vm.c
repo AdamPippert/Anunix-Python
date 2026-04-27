@@ -56,7 +56,10 @@ struct gdpy_frame *gdpy_frame_new(struct gdpy_vm *vm,
 	struct gdpy_frame *f;
 	if (frame_pool_size > 0) {
 		f = frame_pool[--frame_pool_size];
-		/* fastlocals/cells/pending_kwnames are already NULLed by free */
+		/* Null fastlocals up to this code's nvarnames (handles when new
+		 * function has more locals than previous user of this frame) */
+		for (int i = 0; i < code->nvarnames; i++)
+			f->fastlocals[i] = NULL;
 		f->ncells      = 0;
 		f->block_depth = 0;
 		f->sp          = 0;
@@ -85,8 +88,9 @@ void gdpy_frame_free(struct gdpy_frame *frame)
 	/* Drain remaining stack values */
 	while (frame->sp > 0)
 		GDPY_DECREF(frame->stack[--frame->sp]);
-	/* Release and null fast locals (null enables safe pool recycling) */
-	for (int i = 0; i < GDPY_MAX_LOCALS; i++) {
+	/* Release and null fast locals — only up to nvarnames, not all 512 */
+	int nlocals = frame->code ? frame->code->nvarnames : 0;
+	for (int i = 0; i < nlocals; i++) {
 		GDPY_DECREF(frame->fastlocals[i]);
 		frame->fastlocals[i] = NULL;
 	}
