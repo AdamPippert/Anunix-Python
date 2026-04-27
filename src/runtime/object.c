@@ -904,6 +904,28 @@ static struct gdpy_obj *list_add(struct gdpy_obj *a, struct gdpy_obj *b)
 	return r;
 }
 
+static struct gdpy_obj *list_mul(struct gdpy_obj *a, struct gdpy_obj *b)
+{
+	int64_t times = 0;
+	if (b->type == GDPY_T_INT || b->type == GDPY_T_BOOL)
+		times = b->v.i;
+	else if (a->type == GDPY_T_INT || a->type == GDPY_T_BOOL) {
+		times = a->v.i;
+		a = b; /* swap: int * list */
+	} else
+		return NULL;
+	if (times <= 0) return gdpy_list_new(0);
+	size_t n = a->v.list.len * (size_t)times;
+	struct gdpy_obj *r = gdpy_list_new(n);
+	if (!r) return NULL;
+	for (int64_t t = 0; t < times; t++)
+		for (size_t i = 0; i < a->v.list.len; i++) {
+			GDPY_INCREF(a->v.list.items[i]);
+			r->v.list.items[r->v.list.len++] = a->v.list.items[i];
+		}
+	return r;
+}
+
 static int64_t list_len(struct gdpy_obj *a) { return (int64_t)a->v.list.len; }
 
 static struct gdpy_obj *list_getitem(struct gdpy_obj *a, struct gdpy_obj *idx)
@@ -1198,6 +1220,7 @@ static struct gdpy_obj *list_getattr(struct gdpy_obj *self, const char *name)
 const struct gdpy_type_ops gdpy_list_ops = {
 	.name		= "list",
 	.add		= list_add,
+	.mul		= list_mul,
 	.bool_val	= list_bool,
 	.len		= list_len,
 	.getitem	= list_getitem,

@@ -407,9 +407,10 @@ int gdpy_op_load_subscr(struct gdpy_vm *vm, struct gdpy_frame *f)
 
 int gdpy_op_store_subscr(struct gdpy_vm *vm, struct gdpy_frame *f)
 {
-	struct gdpy_obj *val = gdpy_pop(f);
-	struct gdpy_obj *obj = gdpy_pop(f);
+	/* Stack: [..., val, obj, key]  TOS=key */
 	struct gdpy_obj *key = gdpy_pop(f);
+	struct gdpy_obj *obj = gdpy_pop(f);
+	struct gdpy_obj *val = gdpy_pop(f);
 	int r = GDPY_ERR;
 
 	if (obj->ops && obj->ops->setitem)
