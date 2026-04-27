@@ -2259,7 +2259,8 @@ const struct gdpy_type_ops gdpy_generator_ops	= { .name = "generator" };
  * ==================================================================== */
 
 /* Small integer cache */
-static struct gdpy_obj *int_cache[262];	/* indices 0–261 → values -5..256 */
+struct gdpy_obj *gdpy_int_cache[262];	/* indices 0–261 → values -5..256 */
+#define int_cache gdpy_int_cache
 #define INT_CACHE_MIN (-5)
 #define INT_CACHE_MAX (256)
 

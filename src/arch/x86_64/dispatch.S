@@ -51,9 +51,11 @@
 .set OBJ_GC_NEXT,      16       /* struct gdpy_obj *gc_next (freelist ptr) */
 .set OBJ_VAL,          32       /* union v (v.i = int64, v.f = double, …) */
 
-/* ---- Integer freelist inline constants --------------------------------- */
+/* ---- Integer freelist and cache inline constants ----------------------- */
 .set INT_FREELIST_CAP, 4096     /* max free-list size before falling to free() */
 .set INT_CACHE_MAX,    256      /* values > this are never in the int cache */
+.set INT_CACHE_BIAS,   5        /* index = value - INT_CACHE_MIN = value + 5 */
+.set INT_CACHE_SLOTS,  261      /* max unsigned index = 256 + 5 */
 
 /* ---- struct gdpy_vm offsets ------------------------------------------- */
 .set VM_FRAME,         0        /* struct gdpy_frame *frame */
@@ -199,11 +201,25 @@ SYM(gdpy_step_x86_64):
 	leal	-2(%rax), %eax
 	movl	%eax, FRAME_SP(%r12)
 
-	/* Inline alloc: only for results outside the int cache range.
-	 * Values ≤ 256 may already be singletons; let gdpy_int_new handle them. */
+	/* Three-path alloc:
+	 *  1. result > 256: inline freelist (no function call)
+	 *  2. result in [-5..256]: inline int_cache lookup (no function call on hit)
+	 *  3. fallback: call gdpy_int_new (cache miss or < -5) */
 	cmpq	$INT_CACHE_MAX, %r13
-	jle	.Lbinary_add_slow		/* in cache range → C slow path */
+	jg	.Lbinary_add_freelist		/* path 1: out-of-cache large value */
 
+	/* Path 2: check int_cache[result+5] */
+	leaq	INT_CACHE_BIAS(%r13), %rcx	/* rcx = result + 5 (unsigned index) */
+	cmpq	$INT_CACHE_SLOTS, %rcx
+	ja	.Lbinary_add_slow		/* result < -5: use C */
+	leaq	SYM(gdpy_int_cache)(%rip), %rax
+	movq	(%rax,%rcx,8), %rax		/* rax = cache[idx] */
+	testq	%rax, %rax
+	jz	.Lbinary_add_slow		/* cache miss: C will alloc + populate */
+	incl	OBJ_REFCOUNT(%rax)		/* INCREF cached singleton */
+	jmp	.Lbinary_add_decref_a		/* skip freelist alloc */
+
+.Lbinary_add_freelist:
 	movq	SYM(gdpy_int_fl_head)(%rip), %rax
 	testq	%rax, %rax
 	jz	.Lbinary_add_slow		/* freelist empty → C slow path */
@@ -217,15 +233,16 @@ SYM(gdpy_step_x86_64):
 
 	/* Inline DECREF a (%rdx): type is INT (already checked).
 	 * If refcount hits 0, push directly to freelist (bypass gdpy_obj_dealloc). */
+.Lbinary_add_decref_a:
 	subl	$1, OBJ_REFCOUNT(%rdx)
-	jnz	.Lbinary_add_decb_inl
+	jnz	.Lbinary_add_decref_b
 	cmpl	$INT_FREELIST_CAP, SYM(gdpy_int_fl_count)(%rip)
 	jge	.Lbinary_add_dealloc_a		/* freelist full → call free() path */
 	movq	SYM(gdpy_int_fl_head)(%rip), %rcx
 	movq	%rcx, OBJ_GC_NEXT(%rdx)
 	movq	%rdx, SYM(gdpy_int_fl_head)(%rip)
 	incl	SYM(gdpy_int_fl_count)(%rip)
-.Lbinary_add_decb_inl:
+.Lbinary_add_decref_b:
 	/* Inline DECREF b (%rsi): type is INT. */
 	subl	$1, OBJ_REFCOUNT(%rsi)
 	jnz	.Lbinary_add_push
@@ -338,8 +355,20 @@ SYM(gdpy_step_x86_64):
 	movl	%eax, FRAME_SP(%r12)
 
 	cmpq	$INT_CACHE_MAX, %r13
-	jle	.Lbinary_sub_slow
+	jg	.Lbinary_sub_freelist
 
+	/* Path 2: int_cache lookup for result in [-5..256] */
+	leaq	INT_CACHE_BIAS(%r13), %rcx
+	cmpq	$INT_CACHE_SLOTS, %rcx
+	ja	.Lbinary_sub_slow
+	leaq	SYM(gdpy_int_cache)(%rip), %rax
+	movq	(%rax,%rcx,8), %rax
+	testq	%rax, %rax
+	jz	.Lbinary_sub_slow
+	incl	OBJ_REFCOUNT(%rax)
+	jmp	.Lbinary_sub_decref_a
+
+.Lbinary_sub_freelist:
 	movq	SYM(gdpy_int_fl_head)(%rip), %rax
 	testq	%rax, %rax
 	jz	.Lbinary_sub_slow
@@ -350,15 +379,16 @@ SYM(gdpy_step_x86_64):
 	movl	$1, OBJ_REFCOUNT(%rax)
 	movq	%r13, OBJ_VAL(%rax)
 
+.Lbinary_sub_decref_a:
 	subl	$1, OBJ_REFCOUNT(%rdx)
-	jnz	.Lbinary_sub_decb_inl
+	jnz	.Lbinary_sub_decref_b
 	cmpl	$INT_FREELIST_CAP, SYM(gdpy_int_fl_count)(%rip)
 	jge	.Lbinary_sub_dealloc_a
 	movq	SYM(gdpy_int_fl_head)(%rip), %rcx
 	movq	%rcx, OBJ_GC_NEXT(%rdx)
 	movq	%rdx, SYM(gdpy_int_fl_head)(%rip)
 	incl	SYM(gdpy_int_fl_count)(%rip)
-.Lbinary_sub_decb_inl:
+.Lbinary_sub_decref_b:
 	subl	$1, OBJ_REFCOUNT(%rsi)
 	jnz	.Lbinary_sub_push
 	cmpl	$INT_FREELIST_CAP, SYM(gdpy_int_fl_count)(%rip)
