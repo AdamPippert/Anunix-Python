@@ -569,6 +569,34 @@ SYM(gdpy_step_x86_64):
  * the correct instruction address.  On success (return 0) jump back
  * to dispatch; on non-zero jump to epilogue.
  * ================================================================== */
+/* ==================================================================
+ * PUSH_NULL (0x0C) — push NULL sentinel onto the value stack.
+ * Used to reserve the "self" slot before a CALL sequence.
+ * Fully inlined: no C call needed.
+ * ================================================================== */
+.Lop_push_null:
+	movl	FRAME_SP(%r12), %ecx
+	movq	$0, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+/* ==================================================================
+ * CALL (0x50) — call a callable with argc positional args.
+ * Warm handler: bypasses gdpy_step wrapper, calls gdpy_op_call directly.
+ * ================================================================== */
+.Lop_call:
+	movl	1(%r14), %edx
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	movq	%rbx, %rdi
+	movq	%r12, %rsi
+	call	SYM(gdpy_op_call)
+	testl	%eax, %eax
+	jnz	.Lepilogue
+	jmp	.Ldispatch
+
 .Lop_load_global:
 	movl	1(%r14), %edx
 	addq	$INSN_SIZE, %r14
@@ -648,8 +676,12 @@ SYM(gdpy_step_x86_64):
 	.long	.Lcold_fallback         - .Ljump_table	/* 0x04 STORE_GLOBAL */
 	.long	.Lop_load_name          - .Ljump_table	/* 0x05 LOAD_NAME */
 	.long	.Lop_store_name         - .Ljump_table	/* 0x06 STORE_NAME */
-	.rept	9
-	.long	.Lcold_fallback         - .Ljump_table	/* 0x07–0x0f */
+	.rept	5
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x07–0x0b */
+	.endr
+	.long	.Lop_push_null          - .Ljump_table	/* 0x0c PUSH_NULL */
+	.rept	3
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x0d–0x0f */
 	.endr
 	/* 0x10–0x1f */
 	.long	.Lop_binary_add         - .Ljump_table	/* 0x10 BINARY_ADD */
@@ -680,8 +712,9 @@ SYM(gdpy_step_x86_64):
 	.long	.Lcold_fallback         - .Ljump_table	/* 0x41–0x4f */
 	.endr
 	/* 0x50–0x5f */
-	.rept	3
-	.long	.Lcold_fallback         - .Ljump_table	/* 0x50–0x52 */
+	.long	.Lop_call               - .Ljump_table	/* 0x50 CALL */
+	.rept	2
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x51–0x52 */
 	.endr
 	.long	.Lop_return_value       - .Ljump_table	/* 0x53 RETURN_VALUE */
 	.rept	12

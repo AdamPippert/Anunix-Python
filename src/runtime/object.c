@@ -1493,7 +1493,8 @@ int gdpy_dict_del(struct gdpy_obj *dict, struct gdpy_obj *key)
 
 struct gdpy_obj *gdpy_dict_get_str(struct gdpy_obj *dict, const char *key)
 {
-	struct gdpy_obj *k = gdpy_str_new_cstr(key);
+	/* Use intern table so repeated lookups avoid malloc/free per call. */
+	struct gdpy_obj *k = gdpy_str_intern(key, strlen(key));
 	if (!k)
 		return NULL;
 	struct gdpy_obj *v = gdpy_dict_get(dict, k);
