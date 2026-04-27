@@ -51,13 +51,21 @@
 .set OP_STORE_FAST,    0x01
 .set OP_LOAD_CONST,    0x02
 .set OP_LOAD_GLOBAL,   0x03
+.set OP_BINARY_ADD,    0x10
+.set OP_COMPARE_LT,    0x22
+.set OP_POP_JUMP_IF_FALSE, 0x33
 .set OP_POP_TOP,       0x40
 .set OP_RETURN_VALUE,  0x53
 .set OP_HALT,          0xFF
 
+/* ---- GDPy type tags (must match gdpy/object.h) ------------------------- */
+.set GDPY_T_BOOL,      1
+.set GDPY_T_INT,       2
+
 /* ---- Step result codes ------------------------------------------------- */
 .set STEP_CONTINUE,    0
 .set STEP_RETURN,      1
+.set STEP_EXCEPTION,   3
 .set STEP_HALT,        4
 
 /* ---- Instruction size -------------------------------------------------- */
@@ -129,12 +137,205 @@ SYM(gdpy_step_x86_64):
 	je	.Lop_store_fast
 	cmpb	$OP_LOAD_CONST,   %r15b
 	je	.Lop_load_const
+	cmpb	$OP_BINARY_ADD,   %r15b
+	je	.Lop_binary_add
+	cmpb	$OP_COMPARE_LT,   %r15b
+	je	.Lop_compare_lt
+	cmpb	$OP_POP_JUMP_IF_FALSE, %r15b
+	je	.Lop_pop_jump_if_false
 	cmpb	$OP_POP_TOP,      %r15b
 	je	.Lop_pop_top
 	cmpb	$OP_RETURN_VALUE, %r15b
 	je	.Lop_return_value
 	cmpb	$OP_HALT,         %r15b
 	je	.Lhalt
+	jmp	.Lcold_fallback		/* no match — C handles it */
+
+/* ==================================================================
+ * BINARY_ADD (0x10) — pop a, b (both INT); push a+b.
+ * Fast path: INT+INT. Non-INT falls back to C without touching sp.
+ *
+ * Stack frame: we subq $16 to create a 2-slot save area for a and b
+ * across the gdpy_int_new and gdpy_obj_dealloc calls. This keeps
+ * %rsp 16-byte aligned at every call site (prologue leaves it at ≡0).
+ * ================================================================== */
+.Lop_binary_add:
+	subq	$16, %rsp		/* reserve save area; rsp stays ≡0 mod 16 */
+
+	movl	FRAME_SP(%r12), %eax
+	leal	-1(%rax), %ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %rsi	/* b = stack[sp-1] */
+	leal	-2(%rax), %ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %rdx	/* a = stack[sp-2] */
+
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rdx)
+	jne	.Lbinary_add_fallback
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lbinary_add_fallback
+
+	/* Compute int64 sum. */
+	movq	OBJ_VAL(%rdx), %r13
+	addq	OBJ_VAL(%rsi), %r13
+
+	/* Commit pop: sp = sp-2. */
+	leal	-2(%rax), %eax
+	movl	%eax, FRAME_SP(%r12)
+
+	/* Save a, b across gdpy_int_new call. */
+	movq	%rdx, 8(%rsp)
+	movq	%rsi, (%rsp)
+
+	movq	%r13, %rdi
+	call	SYM(gdpy_int_new)		/* rax = new int, or NULL on OOM */
+
+	movq	8(%rsp), %rdx			/* restore a */
+	movq	(%rsp), %rsi			/* restore b */
+
+	/* DECREF a. */
+	subl	$1, OBJ_REFCOUNT(%rdx)
+	jnz	.Lbinary_add_decb
+	movq	%rax, 8(%rsp)			/* save result across dealloc */
+	movq	%rdx, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	8(%rsp), %rax
+.Lbinary_add_decb:
+	/* DECREF b. */
+	movq	(%rsp), %rsi			/* reload (may be clobbered by dealloc) */
+	subl	$1, OBJ_REFCOUNT(%rsi)
+	jnz	.Lbinary_add_post
+	movq	%rax, (%rsp)			/* save result across dealloc */
+	movq	%rsi, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	(%rsp), %rax
+.Lbinary_add_post:
+	addq	$16, %rsp			/* free save area */
+	testq	%rax, %rax
+	jz	.Lbinary_add_exc
+
+	/* Push result at stack[sp], sp++. */
+	movl	FRAME_SP(%r12), %ecx		/* sp-2 */
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)			/* sp = sp-1 (net: pop2 push1) */
+
+	incq	VM_OP_FREQ(%rbx,%r15,8)
+	incq	VM_TOTAL_STEPS(%rbx)
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	xorl	%eax, %eax
+	jmp	.Lepilogue
+
+.Lbinary_add_fallback:
+	addq	$16, %rsp
+	jmp	.Lcold_fallback
+
+.Lbinary_add_exc:
+	movl	$STEP_EXCEPTION, %eax
+	jmp	.Lepilogue
+
+/* ==================================================================
+ * COMPARE_LT (0x22) — pop a, b (both INT); push a<b as True/False.
+ * Fast path: INT<INT using bool singletons (no allocation needed).
+ * ================================================================== */
+.Lop_compare_lt:
+	subq	$16, %rsp
+
+	movl	FRAME_SP(%r12), %eax
+	leal	-1(%rax), %ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %rsi	/* b */
+	leal	-2(%rax), %ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %rdx	/* a */
+
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rdx)
+	jne	.Lcompare_lt_fallback
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lcompare_lt_fallback
+
+	/* Compare a->v.i < b->v.i. */
+	movq	OBJ_VAL(%rdx), %r13
+	cmpq	OBJ_VAL(%rsi), %r13
+	jl	.Lcompare_lt_true
+	leaq	SYM(gdpy_false_singleton)(%rip), %r13
+	jmp	.Lcompare_lt_got_result
+.Lcompare_lt_true:
+	leaq	SYM(gdpy_true_singleton)(%rip), %r13
+.Lcompare_lt_got_result:
+	incl	OBJ_REFCOUNT(%r13)		/* INCREF result singleton */
+
+	/* Store result at stack[sp-2], update sp = sp-1. */
+	leal	-2(%rax), %ecx
+	movq	%r13, FRAME_STACK(%r12,%rcx,8)
+	leal	-1(%rax), %ecx
+	movl	%ecx, FRAME_SP(%r12)
+
+	/* DECREF a (%rdx) and b (%rsi). Save b in save area across dealloc. */
+	movq	%rsi, (%rsp)
+	subl	$1, OBJ_REFCOUNT(%rdx)
+	jnz	.Lcompare_lt_decb
+	movq	%rdx, %rdi
+	call	SYM(gdpy_obj_dealloc)
+.Lcompare_lt_decb:
+	movq	(%rsp), %rsi			/* reload b (dealloc may clobber regs) */
+	subl	$1, OBJ_REFCOUNT(%rsi)
+	jnz	.Lcompare_lt_done
+	movq	%rsi, %rdi
+	call	SYM(gdpy_obj_dealloc)
+.Lcompare_lt_done:
+	addq	$16, %rsp
+	incq	VM_OP_FREQ(%rbx,%r15,8)
+	incq	VM_TOTAL_STEPS(%rbx)
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	xorl	%eax, %eax
+	jmp	.Lepilogue
+
+.Lcompare_lt_fallback:
+	addq	$16, %rsp
+	jmp	.Lcold_fallback
+
+/* ==================================================================
+ * POP_JUMP_IF_FALSE (0x33) — pop TOS; if false, jump to abs target.
+ * Fast path: TOS is a BOOL singleton.  Non-BOOL falls back to C.
+ * arg = absolute byte offset from code->code (matches C impl).
+ * ================================================================== */
+.Lop_pop_jump_if_false:
+	movl	FRAME_SP(%r12), %eax
+	leal	-1(%rax), %ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %rsi	/* v = TOS (peek) */
+
+	cmpl	$GDPY_T_BOOL, OBJ_TYPE(%rsi)
+	jne	.Lcold_fallback			/* not bool — sp unchanged, safe to fall back */
+
+	/* Pop TOS: sp--. */
+	movl	%ecx, FRAME_SP(%r12)
+
+	/* Read 4-byte absolute jump target. */
+	movl	1(%r14), %r8d
+
+	/* DECREF v. Bools are always singletons (refcount 0xFFFFFFFF);
+	 * decrement wraps but never reaches 0, so no dealloc call needed. */
+	subl	$1, OBJ_REFCOUNT(%rsi)
+
+	/* Branch: v->v.i == 0 → false → jump to target. */
+	cmpq	$0, OBJ_VAL(%rsi)
+	jne	.Lpop_jif_taken
+
+	/* False: set PC = code->code + arg. */
+	movq	FRAME_CODE(%r12), %rcx
+	movq	CODE_BYTECODE(%rcx), %rcx
+	addq	%r8, %rcx
+	movq	%rcx, FRAME_PC(%r12)
+	jmp	.Lpop_jif_done
+
+.Lpop_jif_taken:
+	/* True: advance PC normally. */
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+
+.Lpop_jif_done:
+	incq	VM_OP_FREQ(%rbx,%r15,8)
+	incq	VM_TOTAL_STEPS(%rbx)
+	xorl	%eax, %eax
+	jmp	.Lepilogue
 
 	/* ---- Cold fallback: call the C dispatch for everything else ------ */
 	/* frame->pc has NOT been modified — gdpy_step() re-reads it and
