@@ -556,6 +556,53 @@ SYM(gdpy_step_x86_64):
 	jmp	.Ldispatch
 
 /* ==================================================================
+ * Warm handlers for LOAD_GLOBAL (0x03), LOAD_NAME (0x05),
+ * STORE_NAME (0x06).
+ *
+ * These are NOT fully inlined: they call a C function to do the
+ * dict lookup.  But they bypass the gdpy_step wrapper (~20 cycles
+ * of function-call overhead, register save/restore, profiling
+ * increments, and switch dispatch) and call the op handler directly.
+ *
+ * Protocol: advance %r14 and flush FRAME_PC before the call so that
+ * (a) gdpy_step-convention is preserved, and (b) exceptions report
+ * the correct instruction address.  On success (return 0) jump back
+ * to dispatch; on non-zero jump to epilogue.
+ * ================================================================== */
+.Lop_load_global:
+	movl	1(%r14), %edx
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	movq	%rbx, %rdi
+	movq	%r12, %rsi
+	call	SYM(gdpy_op_load_global)
+	testl	%eax, %eax
+	jnz	.Lepilogue
+	jmp	.Ldispatch
+
+.Lop_load_name:
+	movl	1(%r14), %edx
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	movq	%rbx, %rdi
+	movq	%r12, %rsi
+	call	SYM(gdpy_op_load_name)
+	testl	%eax, %eax
+	jnz	.Lepilogue
+	jmp	.Ldispatch
+
+.Lop_store_name:
+	movl	1(%r14), %edx
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	movq	%rbx, %rdi
+	movq	%r12, %rsi
+	call	SYM(gdpy_op_store_name)
+	testl	%eax, %eax
+	jnz	.Lepilogue
+	jmp	.Ldispatch
+
+/* ==================================================================
  * RETURN_VALUE (0x53) — signal return to the eval loop.
  * The return value is left on the stack; gdpy_eval() pops it.
  * ================================================================== */
@@ -597,9 +644,12 @@ SYM(gdpy_step_x86_64):
 	.long	.Lop_load_fast          - .Ljump_table	/* 0x00 LOAD_FAST */
 	.long	.Lop_store_fast         - .Ljump_table	/* 0x01 STORE_FAST */
 	.long	.Lop_load_const         - .Ljump_table	/* 0x02 LOAD_CONST */
-	.long	.Lcold_fallback         - .Ljump_table	/* 0x03 LOAD_GLOBAL */
-	.rept	12
-	.long	.Lcold_fallback         - .Ljump_table	/* 0x04–0x0f */
+	.long	.Lop_load_global        - .Ljump_table	/* 0x03 LOAD_GLOBAL */
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x04 STORE_GLOBAL */
+	.long	.Lop_load_name          - .Ljump_table	/* 0x05 LOAD_NAME */
+	.long	.Lop_store_name         - .Ljump_table	/* 0x06 STORE_NAME */
+	.rept	9
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x07–0x0f */
 	.endr
 	/* 0x10–0x1f */
 	.long	.Lop_binary_add         - .Ljump_table	/* 0x10 BINARY_ADD */
