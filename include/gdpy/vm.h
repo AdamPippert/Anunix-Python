@@ -158,6 +158,12 @@ struct gdpy_frame *gdpy_frame_new(struct gdpy_vm *vm,
 				  struct gdpy_obj *locals);
 void		   gdpy_frame_free(struct gdpy_frame *frame);
 
+/* Fast variants for the asm call path — skip cold cache lines. */
+struct gdpy_frame *gdpy_frame_new_fast(struct gdpy_vm *vm,
+				       struct gdpy_code *code,
+				       struct gdpy_obj *globals);
+void		   gdpy_frame_free_fast(struct gdpy_frame *frame);
+
 /* ---------- exception helpers ---------------------------------------- */
 
 void gdpy_vm_set_exc(struct gdpy_vm *vm, const char *type,

@@ -119,6 +119,63 @@ void gdpy_frame_free(struct gdpy_frame *frame)
 	free(frame);
 }
 
+/*
+ * gdpy_frame_new_fast — pool-only frame allocator for the asm fast-CALL path.
+ *
+ * Skips cold cache lines that are never used by simple (non-closure,
+ * non-generator) functions:
+ *   line 328 (offset 21048): ncells
+ *   line 336 (offset 21536): block_depth, exc.{type,value,active}
+ *   line 337 (offset 21568): depth, pending_kwnames
+ *
+ * Returns NULL if pool is empty — caller falls back to .Lcall_slow which
+ * goes through gdpy_op_call → gdpy_frame_new (calloc path).
+ *
+ * Only valid for non-closure, non-generator, non-coroutine functions where
+ * locals==NULL (fastlocals path).  Caller fills fastlocals[0..argc-1] with
+ * transferred arg ownership after this returns.
+ */
+struct gdpy_frame *gdpy_frame_new_fast(struct gdpy_vm *vm,
+				       struct gdpy_code *code,
+				       struct gdpy_obj *globals)
+{
+	if (frame_pool_size == 0)
+		return NULL;
+	struct gdpy_frame *f = frame_pool[--frame_pool_size];
+	/* Zero only non-arg locals (arg slots get overwritten by caller). */
+	for (int i = code->argcount; i < code->nvarnames; i++)
+		f->fastlocals[i] = NULL;
+	f->sp       = 0;
+	f->back     = vm->frame;
+	f->code     = code;
+	f->pc       = code->code;
+	f->globals  = globals;
+	f->locals   = NULL;
+	f->builtins = vm->builtins;
+	return f;
+}
+
+/*
+ * gdpy_frame_free_fast — pool return for asm fast-RETURN path.
+ *
+ * Skips cold-line reads of ncells (line 328) and pending_kwnames (line 337).
+ * Safe because: sp is guaranteed 0 when called (caller already popped retval),
+ * and fast-path functions have ncells==0 and pending_kwnames==NULL.
+ */
+void gdpy_frame_free_fast(struct gdpy_frame *frame)
+{
+	int nlocals = frame->code ? frame->code->nvarnames : 0;
+	for (int i = 0; i < nlocals; i++) {
+		GDPY_DECREF(frame->fastlocals[i]);
+		frame->fastlocals[i] = NULL;
+	}
+	if (frame_pool_size < FRAME_POOL_CAP) {
+		frame_pool[frame_pool_size++] = frame;
+		return;
+	}
+	free(frame);
+}
+
 int gdpy_vm_detect_heteris(struct gdpy_vm *vm)
 {
 #ifdef GDPY_ARCH_RISCV64

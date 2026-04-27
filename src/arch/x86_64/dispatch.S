@@ -675,12 +675,12 @@ SYM(gdpy_step_x86_64):
 	/* globals = fn->globals */
 	movq	8(%rax), %rdx			/* rdx = fn->globals */
 
-	/* gdpy_frame_new(vm, code, globals, NULL) — rsi=code already set */
+	/* gdpy_frame_new_fast(vm, code, globals) — rsi=code, rdx=globals already set.
+	 * Returns NULL if pool empty; fall back to gdpy_op_call which uses calloc path. */
 	movq	%rbx, %rdi
-	xorl	%ecx, %ecx			/* locals = NULL */
-	call	SYM(gdpy_frame_new)
+	call	SYM(gdpy_frame_new_fast)
 	testq	%rax, %rax
-	jz	.Lcall_slow			/* OOM: fall back (PC already advanced) */
+	jz	.Lcall_slow			/* pool empty — fall back */
 
 	movq	%rax, %r14			/* r14 = new_frame (temporary) */
 
@@ -985,9 +985,9 @@ SYM(gdpy_step_x86_64):
 	movq	FRAME_STACK(%r12,%rcx,8), %r13
 	movl	%ecx, FRAME_SP(%r12)
 
-	/* Free current (child) frame — goes to frame pool. */
+	/* Free current (child) frame — fast variant skips cold cache lines. */
 	movq	%r12, %rdi
-	call	SYM(gdpy_frame_free)
+	call	SYM(gdpy_frame_free_fast)
 
 	/* Switch to parent. */
 	movq	%r15, %r12
