@@ -1135,21 +1135,22 @@ static int list_obj_lt(struct gdpy_obj *a, struct gdpy_obj *b)
 	return 0;
 }
 
+static int list_sort_cmp(const void *a, const void *b)
+{
+	struct gdpy_obj *oa = *(struct gdpy_obj *const *)a;
+	struct gdpy_obj *ob = *(struct gdpy_obj *const *)b;
+	if (list_obj_lt(oa, ob)) return -1;
+	if (list_obj_lt(ob, oa)) return  1;
+	return 0;
+}
+
 static struct gdpy_obj *list_m_sort(LIST_METH_SIG)
 {
 	if (argc < 1 || args[0]->type != GDPY_T_LIST) return NULL;
 	struct gdpy_obj *lst = args[0];
 	size_t n = lst->v.list.len;
-	/* Insertion sort — stable, O(n^2) but simple without qsort context */
-	for (size_t i = 1; i < n; i++) {
-		struct gdpy_obj *key = lst->v.list.items[i];
-		size_t j = i;
-		while (j > 0 && list_obj_lt(key, lst->v.list.items[j - 1])) {
-			lst->v.list.items[j] = lst->v.list.items[j - 1];
-			j--;
-		}
-		lst->v.list.items[j] = key;
-	}
+	if (n > 1)
+		qsort(lst->v.list.items, n, sizeof(struct gdpy_obj *), list_sort_cmp);
 	GDPY_INCREF(GDPY_NONE);
 	return GDPY_NONE;
 }
