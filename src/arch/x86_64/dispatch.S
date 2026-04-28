@@ -928,7 +928,76 @@ SYM(gdpy_step_x86_64):
 	jmp	.Lload_fast_cmp_false
 
 .Lload_fast_cmp_true:
-	/* Condition True → POP_JUMP_IF_FALSE not taken → advance 4 opcodes. */
+	/* Condition True → try 6-way fusion: LOAD_FAST + RETURN_VALUE follows?
+	 * If yes and we're in a child asm frame, inline the full return. */
+	movzbq	(4*INSN_SIZE)(%r14), %rcx	/* opcode at PC+20 */
+	cmpl	$OP_LOAD_FAST, %ecx
+	jne	.Lload_fast_cmp_true_simple
+	movzbq	(5*INSN_SIZE)(%r14), %rcx	/* opcode at PC+25 */
+	cmpl	$OP_RETURN_VALUE, %ecx
+	jne	.Lload_fast_cmp_true_simple
+	/* Only fuse when not returning to C (r12 == rbp → return_to_c). */
+	cmpq	%rbp, %r12
+	je	.Lload_fast_cmp_true_simple
+	movq	FRAME_BACK(%r12), %r15
+	testq	%r15, %r15
+	jz	.Lload_fast_cmp_true_simple
+	/* Steal ownership of retval from fastlocals[arg2]. */
+	movl	(4*INSN_SIZE+1)(%r14), %ecx	/* LOAD_FAST arg2 at PC+21 */
+	movq	FRAME_FASTLOCALS(%r12,%rcx,8), %r13	/* r13 = retval */
+	testq	%r13, %r13
+	jz	.Lload_fast_cmp_true_simple	/* NULL fastlocal → fall back */
+	movq	$0, FRAME_FASTLOCALS(%r12,%rcx,8)	/* null slot (ownership stolen) */
+	/* Inline frame_free_fast: DECREF all remaining fastlocals. */
+	movq	FRAME_CODE(%r12), %rax
+	movl	CODE_NVARNAMES(%rax), %eax
+	testl	%eax, %eax
+	jz	.Lfuse6_to_pool
+	xorl	%ecx, %ecx
+.Lfuse6_decref:
+	movq	FRAME_FASTLOCALS(%r12,%rcx,8), %rdi
+	movq	$0, FRAME_FASTLOCALS(%r12,%rcx,8)
+	testq	%rdi, %rdi
+	jz	.Lfuse6_decref_next
+	subl	$1, OBJ_REFCOUNT(%rdi)
+	jz	.Lfuse6_dealloc_local		/* cold: refcount hit 0 */
+.Lfuse6_decref_next:
+	incl	%ecx
+	cmpl	%eax, %ecx
+	jl	.Lfuse6_decref
+.Lfuse6_to_pool:
+	movl	SYM(gdpy_frame_pool_size)(%rip), %eax
+	cmpl	$FRAME_POOL_CAP, %eax
+	jge	.Lfuse6_pool_full		/* cold: pool full */
+	leaq	SYM(gdpy_frame_pool)(%rip), %rcx
+	movq	%r12, (%rcx,%rax,8)
+	incl	%eax
+	movl	%eax, SYM(gdpy_frame_pool_size)(%rip)
+.Lfuse6_switch_parent:
+	/* Switch to parent frame, push retval. */
+	movq	%r15, %r12
+	movq	%r12, VM_FRAME(%rbx)
+	movq	FRAME_PC(%r12), %r14
+	movl	FRAME_SP(%r12), %ecx
+	movq	%r13, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+
+.Lfuse6_dealloc_local:
+	/* cold: fastlocal refcount hit 0 */
+	pushq	%rax				/* save nvarnames */
+	pushq	%rcx				/* save loop index — keeps 16-byte align */
+	call	SYM(gdpy_obj_dealloc)
+	popq	%rcx
+	popq	%rax
+	jmp	.Lfuse6_decref_next
+
+.Lfuse6_pool_full:
+	movq	%r12, %rdi
+	call	SYM(free)
+	jmp	.Lfuse6_switch_parent
+
+.Lload_fast_cmp_true_simple:
 	addq	$(4*INSN_SIZE), %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
