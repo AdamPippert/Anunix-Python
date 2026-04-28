@@ -299,12 +299,69 @@ SYM(gdpy_step_x86_64):
 	movq	%rsi, SYM(gdpy_int_fl_head)(%rip)
 	incl	SYM(gdpy_int_fl_count)(%rip)
 .Lbinary_add_push:
+	/* Fusion: BINARY_ADD + RETURN_VALUE — inline return, skip push. */
+	movzbq	INSN_SIZE(%r14), %rcx
+	cmpl	$OP_RETURN_VALUE, %ecx
+	je	.Lbinary_add_return_fuse
+.Lbinary_add_push_normal:
 	movl	FRAME_SP(%r12), %ecx
 	movq	%rax, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
+
+.Lbinary_add_return_fuse:
+	/* Inline RETURN_VALUE: result in %rax, skip push+pop. */
+	cmpq	%rbp, %r12
+	je	.Lbinary_add_push_normal	/* returning to C → normal push */
+	movq	FRAME_BACK(%r12), %r15
+	testq	%r15, %r15
+	je	.Lbinary_add_push_normal	/* no parent → normal push */
+	movq	%rax, %r13			/* r13 = retval (callee-saved) */
+	movq	FRAME_CODE(%r12), %rax
+	movl	CODE_NVARNAMES(%rax), %ecx	/* ecx = nvarnames */
+	testl	%ecx, %ecx
+	jz	.Lbadd_ret_to_pool
+	xorl	%eax, %eax			/* eax = loop index */
+.Lbadd_ret_decref:
+	movq	FRAME_FASTLOCALS(%r12,%rax,8), %rdi
+	movq	$0, FRAME_FASTLOCALS(%r12,%rax,8)
+	testq	%rdi, %rdi
+	jz	.Lbadd_ret_decref_next
+	subl	$1, OBJ_REFCOUNT(%rdi)
+	jz	.Lbadd_ret_dealloc		/* cold: refcount hit 0 */
+.Lbadd_ret_decref_next:
+	incl	%eax
+	cmpl	%ecx, %eax
+	jl	.Lbadd_ret_decref
+.Lbadd_ret_to_pool:
+	movl	SYM(gdpy_frame_pool_size)(%rip), %eax
+	cmpl	$FRAME_POOL_CAP, %eax
+	jge	.Lbadd_ret_pool_full		/* cold: pool full */
+	leaq	SYM(gdpy_frame_pool)(%rip), %rcx
+	movq	%r12, (%rcx,%rax,8)
+	incl	%eax
+	movl	%eax, SYM(gdpy_frame_pool_size)(%rip)
+.Lbadd_ret_switch:
+	movq	%r15, %r12
+	movq	%r12, VM_FRAME(%rbx)
+	movq	FRAME_PC(%r12), %r14
+	movl	FRAME_SP(%r12), %ecx
+	movq	%r13, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+.Lbadd_ret_dealloc:
+	pushq	%rcx				/* save nvarnames — keeps 16-byte align */
+	pushq	%rax				/* save loop index */
+	call	SYM(gdpy_obj_dealloc)
+	popq	%rax
+	popq	%rcx
+	jmp	.Lbadd_ret_decref_next
+.Lbadd_ret_pool_full:
+	movq	%r12, %rdi
+	call	SYM(free)
+	jmp	.Lbadd_ret_switch
 
 	/* Rare: freelist full for a — call gdpy_obj_dealloc (saves %rax across call). */
 .Lbinary_add_dealloc_a:
