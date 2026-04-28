@@ -71,6 +71,7 @@
 .set OP_STORE_FAST,    0x01
 .set OP_LOAD_CONST,    0x02
 .set OP_LOAD_GLOBAL,   0x03
+.set OP_STORE_NAME,    0x06
 .set OP_BINARY_ADD,    0x10
 .set OP_BINARY_SUB,    0x11
 .set OP_COMPARE_LT,    0x22
@@ -205,6 +206,46 @@ SYM(gdpy_step_x86_64):
 	leal	-2(%rax), %eax
 	movl	%eax, FRAME_SP(%r12)
 
+	/* Fused BINARY_ADD + STORE_NAME: if the next instruction is STORE_NAME
+	 * and TOS1 (a = %rdx) is the same object as fastlocals[X] with refcount
+	 * exactly 2 (fastlocals + stack), update a->val in place — no freelist
+	 * alloc/free, no stack push/pop, and STORE_NAME is consumed here too.
+	 * Hot in tight loops: "total = total + i; i = i + 1" always qualifies. */
+	movzbq	INSN_SIZE(%r14), %rcx		/* peek next opcode */
+	cmpl	$OP_STORE_NAME, %ecx
+	jne	.Lbinary_add_alloc
+	movl	(INSN_SIZE+1)(%r14), %r15d	/* STORE_NAME name index */
+	movq	FRAME_FASTLOCALS(%r12,%r15,8), %rax	/* old_x = fastlocals[X] */
+	cmpq	%rdx, %rax			/* old_x == a? */
+	jne	.Lbinary_add_alloc
+	cmpl	$2, OBJ_REFCOUNT(%rdx)		/* refcount exactly 2 (fastlocals+stack)? */
+	jne	.Lbinary_add_alloc
+
+	/* In-place update: write sum into a, decref a and b, skip STORE_NAME. */
+	movq	%r13, OBJ_VAL(%rdx)		/* a->v.i = sum */
+	subl	$1, OBJ_REFCOUNT(%rdx)		/* DECREF a: 2→1 (fastlocals still owns) */
+	subl	$1, OBJ_REFCOUNT(%rsi)		/* DECREF b: 2→1 or cached-singleton */
+	jnz	.Lbinary_add_inplace_done
+	/* b's refcount hit 0 (rare: b was a temporary with no other owner) */
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lbinary_add_inplace_b_dealloc
+	cmpl	$INT_FREELIST_CAP, SYM(gdpy_int_fl_count)(%rip)
+	jge	.Lbinary_add_inplace_b_dealloc
+	movq	SYM(gdpy_int_fl_head)(%rip), %rax
+	movq	%rax, OBJ_GC_NEXT(%rsi)
+	movq	%rsi, SYM(gdpy_int_fl_head)(%rip)
+	incl	SYM(gdpy_int_fl_count)(%rip)
+.Lbinary_add_inplace_done:
+	addq	$(2*INSN_SIZE), %r14		/* advance past BINARY_ADD + STORE_NAME */
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+.Lbinary_add_inplace_b_dealloc:
+	movq	%rsi, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	jmp	.Lbinary_add_inplace_done
+
+.Lbinary_add_alloc:
 	/* Three-path alloc:
 	 *  1. result > 256: inline freelist (no function call)
 	 *  2. result in [-5..256]: inline int_cache lookup (no function call on hit)
