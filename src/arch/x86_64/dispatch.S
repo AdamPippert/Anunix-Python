@@ -796,34 +796,155 @@ SYM(gdpy_step_x86_64):
 
 /* ==================================================================
  * LOAD_FAST (0x00) — push fastlocals[arg] onto the value stack.
- * Fast path: slot is non-NULL and arg is in range.
+ *
+ * Peephole fusions (all require INT fast value):
+ *   A) LOAD_FAST + LOAD_CONST + BINARY_SUB  → 3 opcodes in 1 dispatch
+ *      Eliminates 2 INCREF/DECREF pairs and 2 stack push/pop pairs.
+ *      Hot in fib: n-1 and n-2 computations.
+ *   B) LOAD_FAST + LOAD_CONST + COMPARE_LE + POP_JUMP_IF_FALSE → 4 in 1
+ *   C) LOAD_FAST + LOAD_CONST + COMPARE_LT + POP_JUMP_IF_FALSE → 4 in 1
+ *      Hot in fib: the `if n <= 1` guard runs on every call.
  * ================================================================== */
 .Lop_load_fast:
-	/* Read 4-byte LE argument from PC+1. */
-	movl	1(%r14), %eax		/* arg (zero-extended to %rax) */
-
-	/* Bounds check: arg < code->nvarnames. */
+	movl	1(%r14), %eax		/* arg */
 	movq	FRAME_CODE(%r12), %rcx
 	movl	CODE_NVARNAMES(%rcx), %r8d
 	cmpl	%r8d, %eax
-	jae	.Lcold_fallback		/* out of range → C error path */
-
-	/* Load fastlocals[arg]. */
+	jae	.Lcold_fallback
 	movq	FRAME_FASTLOCALS(%r12,%rax,8), %rdx
 	testq	%rdx, %rdx
-	jz	.Lcold_fallback		/* NULL → UnboundLocalError in C */
+	jz	.Lcold_fallback
 
-	/* INCREF: stack gets an owned reference. */
+	/* Fusion probe: INT value + LOAD_CONST at PC+5? */
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rdx)
+	jne	.Lload_fast_incref_push
+	movzbq	INSN_SIZE(%r14), %rcx
+	cmpl	$OP_LOAD_CONST, %ecx
+	jne	.Lload_fast_incref_push
+
+	/* Check opcode at PC+10 to select fusion. */
+	movzbq	(2*INSN_SIZE)(%r14), %rcx
+	cmpl	$OP_BINARY_SUB, %ecx
+	je	.Lload_fast_sub_fuse
+	cmpl	$OP_COMPARE_LE, %ecx
+	je	.Lload_fast_le_fuse
+	cmpl	$OP_COMPARE_LT, %ecx
+	je	.Lload_fast_lt_fuse
+
+.Lload_fast_incref_push:
 	incl	OBJ_REFCOUNT(%rdx)
-
-	/* stack[sp] = value; sp++. */
-	movl	FRAME_SP(%r12), %ecx	/* sp (zero-extended to %rcx) */
+	movl	FRAME_SP(%r12), %ecx
 	movq	%rdx, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
-
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
+
+/* --- Fusion A: LOAD_FAST + LOAD_CONST + BINARY_SUB → 1 dispatch ---
+ * Skip INCREF of fast value and INCREF of const; skip their matching
+ * DECREFs in BINARY_SUB.  Allocate result from int_cache/freelist. */
+.Lload_fast_sub_fuse:
+	movl	(INSN_SIZE+1)(%r14), %ecx	/* LOAD_CONST arg at PC+6 */
+	movq	FRAME_CODE(%r12), %rsi
+	movq	CODE_CONSTS(%rsi), %rsi
+	movq	(%rsi,%rcx,8), %rsi		/* consts[arg] */
+	testq	%rsi, %rsi
+	jz	.Lload_fast_incref_push
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lload_fast_incref_push
+
+	movq	OBJ_VAL(%rdx), %r13
+	subq	OBJ_VAL(%rsi), %r13		/* r13 = fast.v.i - const.v.i */
+
+	cmpq	$INT_CACHE_MAX, %r13
+	jg	.Lfuse_sub_freelist
+	leaq	INT_CACHE_BIAS(%r13), %rcx
+	cmpq	$INT_CACHE_SLOTS, %rcx
+	ja	.Lfuse_sub_slow
+	leaq	SYM(gdpy_int_cache)(%rip), %rax
+	movq	(%rax,%rcx,8), %rax
+	testq	%rax, %rax
+	jz	.Lfuse_sub_slow
+	incl	OBJ_REFCOUNT(%rax)
+	jmp	.Lfuse_sub_push
+.Lfuse_sub_freelist:
+	movq	SYM(gdpy_int_fl_head)(%rip), %rax
+	testq	%rax, %rax
+	jz	.Lfuse_sub_slow
+	movq	OBJ_GC_NEXT(%rax), %rcx
+	movq	%rcx, SYM(gdpy_int_fl_head)(%rip)
+	decl	SYM(gdpy_int_fl_count)(%rip)
+	movl	$1, OBJ_REFCOUNT(%rax)
+	movq	%r13, OBJ_VAL(%rax)
+	jmp	.Lfuse_sub_push
+.Lfuse_sub_slow:
+	movq	%r13, %rdi
+	call	SYM(gdpy_int_new)		/* no saves needed: rdx/rsi not decrefed */
+	testq	%rax, %rax
+	jz	.Lload_fast_exc
+.Lfuse_sub_push:
+	movl	FRAME_SP(%r12), %ecx
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	addq	$(3*INSN_SIZE), %r14
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+/* --- Fusion B/C: LOAD_FAST + LOAD_CONST + COMPARE_LE/LT + POP_JUMP ---
+ * Read int values directly without touching refcounts.
+ * Jump to POP_JUMP_IF_FALSE target when condition is False. */
+.Lload_fast_le_fuse:
+	movzbq	(3*INSN_SIZE)(%r14), %rcx	/* opcode at PC+15 */
+	cmpl	$OP_POP_JUMP_IF_FALSE, %ecx
+	jne	.Lload_fast_incref_push
+	movl	(INSN_SIZE+1)(%r14), %ecx	/* LOAD_CONST arg at PC+6 */
+	movq	FRAME_CODE(%r12), %rsi
+	movq	CODE_CONSTS(%rsi), %rsi
+	movq	(%rsi,%rcx,8), %rsi
+	testq	%rsi, %rsi
+	jz	.Lload_fast_incref_push
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lload_fast_incref_push
+	movq	OBJ_VAL(%rdx), %rcx
+	cmpq	OBJ_VAL(%rsi), %rcx		/* fast.v.i - const.v.i */
+	jle	.Lload_fast_cmp_true		/* n <= const → True → not taken */
+	jmp	.Lload_fast_cmp_false
+
+.Lload_fast_lt_fuse:
+	movzbq	(3*INSN_SIZE)(%r14), %rcx
+	cmpl	$OP_POP_JUMP_IF_FALSE, %ecx
+	jne	.Lload_fast_incref_push
+	movl	(INSN_SIZE+1)(%r14), %ecx
+	movq	FRAME_CODE(%r12), %rsi
+	movq	CODE_CONSTS(%rsi), %rsi
+	movq	(%rsi,%rcx,8), %rsi
+	testq	%rsi, %rsi
+	jz	.Lload_fast_incref_push
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lload_fast_incref_push
+	movq	OBJ_VAL(%rdx), %rcx
+	cmpq	OBJ_VAL(%rsi), %rcx
+	jl	.Lload_fast_cmp_true
+	jmp	.Lload_fast_cmp_false
+
+.Lload_fast_cmp_true:
+	/* Condition True → POP_JUMP_IF_FALSE not taken → advance 4 opcodes. */
+	addq	$(4*INSN_SIZE), %r14
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+.Lload_fast_cmp_false:
+	/* Condition False → POP_JUMP_IF_FALSE taken → jump to target. */
+	movl	(3*INSN_SIZE+1)(%r14), %ecx	/* 4-byte target at PC+16 */
+	movq	FRAME_CODE(%r12), %rsi
+	movq	CODE_BYTECODE(%rsi), %r14
+	addq	%rcx, %r14
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+.Lload_fast_exc:
+	movl	$STEP_EXCEPTION, %eax
+	jmp	.Lepilogue
 
 /* ==================================================================
  * STORE_FAST (0x01) — pop TOS and store into fastlocals[arg].
