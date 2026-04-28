@@ -71,6 +71,7 @@
 .set OP_STORE_FAST,    0x01
 .set OP_LOAD_CONST,    0x02
 .set OP_LOAD_GLOBAL,   0x03
+.set OP_LOAD_NAME,     0x05
 .set OP_STORE_NAME,    0x06
 .set OP_BINARY_ADD,    0x10
 .set OP_BINARY_SUB,    0x11
@@ -1170,7 +1171,67 @@ SYM(gdpy_step_x86_64):
 	testq	%rax, %rax
 	jz	.Lload_name_cache_miss		/* cache cold — do dict lookup */
 
-	/* Cache hit: borrow→owned INCREF, push, done. */
+	/* Cache hit.  Before INCREF+push, try a 4-instruction fusion:
+	 *
+	 *   LOAD_NAME X + LOAD_NAME Y  + BINARY_ADD + STORE_NAME X  -> x += y
+	 *   LOAD_NAME X + LOAD_CONST C + BINARY_ADD + STORE_NAME X  -> x += c
+	 *
+	 * If X is INT with refcount exactly 1 (only fastlocals holds it), update
+	 * X->v.i in place: zero stack ops, zero INCREF/DECREF, skip 3 instructions.
+	 * Falls through to normal INCREF+push on any mismatch.
+	 */
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rax)
+	jne	.Lload_name_incref_push
+	cmpl	$1, OBJ_REFCOUNT(%rax)
+	jne	.Lload_name_incref_push
+	/* Peek: offset+5 = BINARY_ADD? offset+10 = STORE_NAME X? */
+	movzbq	INSN_SIZE(%r14), %rcx
+	cmpl	$OP_BINARY_ADD, %ecx
+	jne	.Lload_name_incref_push
+	movzbq	(2*INSN_SIZE)(%r14), %rcx
+	cmpl	$OP_STORE_NAME, %ecx
+	jne	.Lload_name_incref_push
+	movl	(2*INSN_SIZE+1)(%r14), %ecx
+	cmpl	%r15d, %ecx			/* STORE_NAME arg == X? */
+	jne	.Lload_name_incref_push
+	/* Peek: offset+0 = LOAD_NAME or LOAD_CONST? */
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_NAME, %ecx
+	je	.Lload_name_fuse4_name		/* x += y */
+	cmpl	$OP_LOAD_CONST, %ecx
+	jne	.Lload_name_incref_push		/* unrecognised middle op */
+
+	/* Pattern B: LOAD_NAME X + LOAD_CONST C + BINARY_ADD + STORE_NAME X (x += c) */
+	movl	1(%r14), %ecx			/* const index C */
+	movq	FRAME_CODE(%r12), %rsi
+	movq	CODE_CONSTS(%rsi), %rsi
+	movq	(%rsi,%rcx,8), %rsi		/* const_obj */
+	testq	%rsi, %rsi
+	jz	.Lload_name_incref_push
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lload_name_incref_push
+	movq	OBJ_VAL(%rsi), %rsi
+	addq	%rsi, OBJ_VAL(%rax)		/* x->v.i += const_val */
+	addq	$(3*INSN_SIZE), %r14		/* advance past LOAD_CONST+BINARY_ADD+STORE_NAME */
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+.Lload_name_fuse4_name:
+	/* Pattern A: LOAD_NAME X + LOAD_NAME Y + BINARY_ADD + STORE_NAME X (x += y) */
+	movl	1(%r14), %ecx			/* Y = second name index */
+	movq	FRAME_FASTLOCALS(%r12,%rcx,8), %rsi	/* y = fastlocals[Y] */
+	testq	%rsi, %rsi
+	jz	.Lload_name_incref_push
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lload_name_incref_push
+	movq	OBJ_VAL(%rax), %rcx
+	addq	OBJ_VAL(%rsi), %rcx
+	movq	%rcx, OBJ_VAL(%rax)		/* x->v.i += y->v.i */
+	addq	$(3*INSN_SIZE), %r14		/* advance past LOAD_NAME Y+BINARY_ADD+STORE_NAME */
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+.Lload_name_incref_push:
 	incl	OBJ_REFCOUNT(%rax)
 	movl	FRAME_SP(%r12), %ecx
 	movq	%rax, FRAME_STACK(%r12,%rcx,8)
