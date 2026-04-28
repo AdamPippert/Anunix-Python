@@ -1187,7 +1187,7 @@ SYM(gdpy_step_x86_64):
 	/* Peek: offset+5 = BINARY_ADD? offset+10 = STORE_NAME X? */
 	movzbq	INSN_SIZE(%r14), %rcx
 	cmpl	$OP_BINARY_ADD, %ecx
-	jne	.Lload_name_incref_push
+	jne	.Lload_name_try_cmp_fuse
 	movzbq	(2*INSN_SIZE)(%r14), %rcx
 	cmpl	$OP_STORE_NAME, %ecx
 	jne	.Lload_name_incref_push
@@ -1228,6 +1228,46 @@ SYM(gdpy_step_x86_64):
 	addq	OBJ_VAL(%rsi), %rcx
 	movq	%rcx, OBJ_VAL(%rax)		/* x->v.i += y->v.i */
 	addq	$(3*INSN_SIZE), %r14		/* advance past LOAD_NAME Y+BINARY_ADD+STORE_NAME */
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+.Lload_name_try_cmp_fuse:
+	/* Pattern C: LOAD_NAME X + LOAD_CONST C + COMPARE_LT + POP_JUMP_IF_FALSE T
+	 * Read X->v.i vs C->v.i directly; no INCREF/DECREF, no stack push/pop.
+	 * %rcx holds the peeked opcode at offset+5 from earlier check.          */
+	cmpl	$OP_COMPARE_LT, %ecx
+	jne	.Lload_name_incref_push
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_CONST, %ecx
+	jne	.Lload_name_incref_push
+	movzbq	(2*INSN_SIZE)(%r14), %rcx
+	cmpl	$OP_POP_JUMP_IF_FALSE, %ecx
+	jne	.Lload_name_incref_push
+	/* X is INT (checked above); load its value. */
+	testq	%rax, %rax
+	jz	.Lload_name_incref_push
+	movq	OBJ_VAL(%rax), %rcx		/* X->v.i */
+	/* Load const C value. */
+	movl	1(%r14), %r15d			/* const index */
+	movq	FRAME_CODE(%r12), %rsi
+	movq	CODE_CONSTS(%rsi), %rsi
+	movq	(%rsi,%r15,8), %rsi		/* const_obj */
+	testq	%rsi, %rsi
+	jz	.Lload_name_incref_push
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lload_name_incref_push
+	cmpq	OBJ_VAL(%rsi), %rcx		/* X->v.i vs C->v.i */
+	jge	.Lload_name_cmp_false		/* X >= C -> jump to POP_JUMP target */
+	/* True (X < C): continue into loop body. */
+	addq	$(3*INSN_SIZE), %r14		/* skip LOAD_CONST+COMPARE_LT+POP_JUMP */
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+.Lload_name_cmp_false:
+	/* False (X >= C): jump to POP_JUMP_IF_FALSE target (absolute offset). */
+	movl	(2*INSN_SIZE+1)(%r14), %ecx	/* POP_JUMP arg */
+	movq	FRAME_CODE(%r12), %r14
+	movq	CODE_BYTECODE(%r14), %r14
+	addq	%rcx, %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
 
