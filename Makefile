@@ -132,7 +132,7 @@ BUILDDIR  := build/$(ARCH)
 
 C_OBJS    := $(patsubst src/%.c, $(BUILDDIR)/%.o, $(ALL_SRCS))
 ASM_OBJS  := $(patsubst src/%.S, $(BUILDDIR)/%.o, $(ASM_SRCS))
-ALL_OBJS  := $(C_OBJS) $(ASM_OBJS)
+ALL_OBJS  := $(ASM_OBJS) $(C_OBJS)
 
 # ---------- target binary ------------------------------------------------ #
 

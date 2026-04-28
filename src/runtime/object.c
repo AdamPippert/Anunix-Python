@@ -53,6 +53,11 @@ size_t gdpy_gc_object_count = 0;
 struct gdpy_obj *gdpy_int_fl_head  = NULL;
 int              gdpy_int_fl_count = 0;
 
+/* C-method freelist — recycles METHOD objects for tight loops like list.append. */
+#define METHOD_FREELIST_CAP 64
+static struct gdpy_obj *method_fl_head  = NULL;
+static int              method_fl_count = 0;
+
 /* ---------- allocation ----------------------------------------------- */
 
 static struct gdpy_obj *obj_alloc(gdpy_type_tag_t type,
@@ -86,6 +91,27 @@ void gdpy_obj_dealloc(struct gdpy_obj *obj)
 			obj->gc_next = gdpy_int_fl_head;
 			gdpy_int_fl_head  = obj;
 			gdpy_int_fl_count++;
+		} else {
+			free(obj);
+		}
+		return;
+	}
+
+	/* C-method freelist — same lifecycle pattern as int freelist.
+	 * Only recycle pure C methods (cfunc set, func NULL). */
+	if (obj->type == GDPY_T_METHOD && obj->v.method.cfunc && !obj->v.method.func) {
+		GDPY_DECREF(obj->v.method.self);
+		obj->v.method.self = NULL;
+		if (obj->gc_prev) {
+			obj->gc_prev->gc_next = obj->gc_next;
+			obj->gc_next->gc_prev = obj->gc_prev;
+			gdpy_gc_object_count--;
+			obj->gc_prev = NULL;
+		}
+		if (method_fl_count < METHOD_FREELIST_CAP) {
+			obj->gc_next = method_fl_head;
+			method_fl_head = obj;
+			method_fl_count++;
 		} else {
 			free(obj);
 		}
@@ -1912,9 +1938,19 @@ const struct gdpy_type_ops gdpy_method_ops = {
 struct gdpy_obj *gdpy_method_new(struct gdpy_obj *self, gdpy_cfunc_t cfunc,
 				 const char *name)
 {
-	struct gdpy_obj *o = obj_alloc(GDPY_T_METHOD, &gdpy_method_ops);
-	if (!o)
-		return NULL;
+	struct gdpy_obj *o;
+	if (cfunc && method_fl_head) {
+		o = method_fl_head;
+		method_fl_head = o->gc_next;
+		method_fl_count--;
+		o->gc_prev = NULL;
+		o->gc_next = NULL;
+		o->refcount = 1;
+	} else {
+		o = obj_alloc(GDPY_T_METHOD, &gdpy_method_ops);
+		if (!o)
+			return NULL;
+	}
 	GDPY_INCREF(self);
 	o->v.method.self  = self;
 	o->v.method.cfunc = cfunc;
