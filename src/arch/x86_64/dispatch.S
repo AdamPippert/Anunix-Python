@@ -71,6 +71,7 @@
 .set OP_STORE_FAST,    0x01
 .set OP_LOAD_CONST,    0x02
 .set OP_LOAD_GLOBAL,   0x03
+.set OP_PUSH_NULL,     0x0c
 .set OP_LOAD_NAME,     0x05
 .set OP_STORE_NAME,    0x06
 .set OP_BINARY_ADD,    0x10
@@ -1347,7 +1348,17 @@ SYM(gdpy_step_x86_64):
 	incl	OBJ_REFCOUNT(%rax)
 	movl	FRAME_SP(%r12), %ecx
 	movq	%rax, FRAME_STACK(%r12,%rcx,8)
-	incl	FRAME_SP(%r12)
+	incl	%ecx
+	movl	%ecx, FRAME_SP(%r12)
+	/* Fusion: PUSH_NULL follows? (gvcache hot path only — runs every call) */
+	movzbq	0(%r14), %r8
+	cmpl	$OP_PUSH_NULL, %r8d
+	jne	.Ldispatch
+	movq	$0, FRAME_STACK(%r12,%rcx,8)	/* stack[sp] = NULL (ecx = post-push sp) */
+	incl	%ecx
+	movl	%ecx, FRAME_SP(%r12)
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
 
 .Lload_global_no_cache:
