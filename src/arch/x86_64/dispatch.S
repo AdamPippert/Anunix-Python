@@ -97,6 +97,9 @@
  */
 .set CO_BAD_FLAGS,     0x032C
 
+/* ---- struct gdpy_func offsets ----------------------------------------- */
+.set FUNC_FAST_CALL_ARGC, 44   /* int fast_call_argc: argcount+1 if fast-callable, else 0 */
+
 /* ---- Step result codes ------------------------------------------------- */
 .set STEP_CONTINUE,    0
 .set STEP_RETURN,      1
@@ -1220,27 +1223,19 @@ SYM(gdpy_step_x86_64):
 	/* fn = callable->v.func */
 	movq	OBJ_VAL(%r13), %rax		/* rax = gdpy_func* */
 
-	/* code must be non-NULL. */
-	movq	0(%rax), %rsi			/* rsi = code */
-	testq	%rsi, %rsi
-	jz	.Lcall_slow
-
-	/* No bad flags (varargs, varkeywords, generator, coroutine, …). */
-	movl	CODE_FLAGS(%rsi), %edx
-	andl	$CO_BAD_FLAGS, %edx
+	/*
+	 * fast_call_argc encodes code!=NULL, !(flags&CO_BAD_FLAGS), nclosure==0,
+	 * and argcount into one precomputed field: value = argcount+1, or 0 if
+	 * not eligible.  Two checks replace the previous five.
+	 */
+	movl	FUNC_FAST_CALL_ARGC(%rax), %edx	/* fast_call_argc */
 	testl	%edx, %edx
-	jnz	.Lcall_slow
-
-	/* argc must equal argcount (all params filled positionally). */
-	movl	CODE_ARGCOUNT(%rsi), %edx
-	cmpl	%edx, %r15d
+	jz	.Lcall_slow			/* not fast-callable */
+	decl	%edx				/* edx = argcount */
+	cmpl	%edx, %r15d			/* argc == argcount? */
 	jne	.Lcall_slow
 
-	/* No closures. */
-	movl	40(%rax), %edx			/* fn->nclosure */
-	testl	%edx, %edx
-	jnz	.Lcall_slow
-
+	movq	0(%rax), %rsi			/* rsi = code */
 	/* globals = fn->globals */
 	movq	8(%rax), %rdx			/* rdx = fn->globals */
 
@@ -1415,6 +1410,7 @@ SYM(gdpy_step_x86_64):
  *   Slow path: fall back to C gdpy_op_load_name for errors / no name_objs.
  * %r13 holds the key across dict_get calls (callee-saved).
  * ================================================================== */
+	.balign	64
 .Lop_load_name:
 	movl	1(%r14), %r15d			/* r15 = arg */
 	addq	$INSN_SIZE, %r14
@@ -1474,6 +1470,7 @@ SYM(gdpy_step_x86_64):
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
 
+	.balign	64
 .Lload_name_fuse4_name:
 	/* Pattern A: LOAD_NAME X + LOAD_NAME Y + BINARY_ADD + STORE_NAME X (x += y) */
 	movl	1(%r14), %ecx			/* Y = second name index */
@@ -1489,6 +1486,7 @@ SYM(gdpy_step_x86_64):
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
 
+	.balign	64
 .Lload_name_try_cmp_fuse:
 	/* Pattern C: LOAD_NAME X + LOAD_CONST C + COMPARE_LT + POP_JUMP_IF_FALSE T
 	 * Read X->v.i vs C->v.i directly; no INCREF/DECREF, no stack push/pop.

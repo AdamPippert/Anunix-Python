@@ -2637,6 +2637,8 @@ struct gdpy_obj *gdpy_function_new(struct gdpy_code *code,
 	o->v.func->code    = code;
 	o->v.func->globals = globals;
 	GDPY_INCREF(globals);
+	o->v.func->fast_call_argc = (code && !(code->flags & CO_BAD_FLAGS))
+				     ? code->argcount + 1 : 0;
 	o->v.func->name    = code ? gdpy_str_new_cstr(code->name) : GDPY_NONE;
 	o->v.func->qualname = o->v.func->name;
 	GDPY_INCREF(o->v.func->name);

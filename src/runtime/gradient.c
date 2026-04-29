@@ -715,8 +715,9 @@ int gdpy_op_make_function(struct gdpy_vm *vm GDPY_UNUSED, struct gdpy_frame *f,
 			struct gdpy_obj **cells = malloc(nfreevars * sizeof(*cells));
 			for (uint32_t i = nfreevars; i-- > 0; )
 				cells[i] = gdpy_pop(f);
-			func->v.func->closure  = cells;
-			func->v.func->nclosure = (int)nfreevars;
+			func->v.func->closure      = cells;
+			func->v.func->nclosure     = (int)nfreevars;
+			func->v.func->fast_call_argc = 0;
 		}
 		if (has_dflt) {
 			func->v.func->defaults = gdpy_pop(f); /* reference transfer */

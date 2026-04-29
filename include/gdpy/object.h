@@ -210,6 +210,8 @@ struct gdpy_code {
 #define CO_GENERATOR	0x0020
 #define CO_COROUTINE	0x0100
 #define CO_ASYNC_GENERATOR 0x0200
+#define CO_BAD_FLAGS	(CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | \
+			 CO_COROUTINE | CO_ASYNC_GENERATOR)
 
 /* ---------- function object ------------------------------------------- */
 
@@ -220,6 +222,12 @@ struct gdpy_func {
 	struct gdpy_obj	 *kwdefaults;	/* keyword defaults dict */
 	struct gdpy_obj	**closure;	/* free variable cells */
 	int		  nclosure;
+	/*
+	 * fast_call_argc: argcount+1 if eligible for asm fast-call path, else 0.
+	 * Occupies the 4-byte padding slot after nclosure (offset 44 of gdpy_func).
+	 * Eligible when: code != NULL, !(flags & CO_BAD_FLAGS), nclosure == 0.
+	 */
+	int		  fast_call_argc;
 	struct gdpy_obj	 *name;		/* str */
 	struct gdpy_obj	 *qualname;	/* str */
 	struct gdpy_obj	 *doc;		/* str or None */
