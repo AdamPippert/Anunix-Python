@@ -1125,9 +1125,50 @@ SYM(gdpy_step_x86_64):
 	movl	1(%r14), %eax		/* arg */
 	movq	FRAME_CODE(%r12), %rcx
 	movq	CODE_CONSTS(%rcx), %rdx	/* consts array */
-	movq	(%rdx,%rax,8), %rsi	/* consts[arg] */
+	movq	(%rdx,%rax,8), %rsi	/* rsi = consts[arg] */
 	testq	%rsi, %rsi
 	jz	.Lcold_fallback		/* NULL const (should not happen) */
+
+	/* Fusion: LOAD_CONST + LOAD_NAME + BINARY_SUB → const - name in 1 dispatch.
+	 * Only valid at module scope; result > INT_CACHE_MAX; freelist non-empty. */
+	movzbl	INSN_SIZE(%r14), %eax
+	cmpl	$OP_LOAD_NAME, %eax
+	jne	.Lload_const_push
+	movzbl	(2*INSN_SIZE)(%r14), %eax
+	cmpl	$OP_BINARY_SUB, %eax
+	jne	.Lload_const_push
+	movq	FRAME_LOCALS(%r12), %rax
+	testq	%rax, %rax
+	jnz	.Lload_const_push		/* function scope — no fastlocals cache */
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lload_const_push
+	movl	(INSN_SIZE+1)(%r14), %eax	/* LOAD_NAME arg = name index */
+	movq	FRAME_FASTLOCALS(%r12,%rax,8), %r13	/* r13 = name_obj */
+	testq	%r13, %r13
+	jz	.Lload_const_push
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%r13)
+	jne	.Lload_const_push
+	movq	OBJ_VAL(%rsi), %r15		/* r15 = const_val */
+	subq	OBJ_VAL(%r13), %r15		/* r15 = const_val - name_val */
+	cmpq	$INT_CACHE_MAX, %r15
+	jle	.Lload_const_push		/* small/negative result — use cache path */
+	movq	SYM(gdpy_int_fl_head)(%rip), %rax
+	testq	%rax, %rax
+	jz	.Lload_const_push		/* freelist empty — fall back */
+	/* Allocate result from freelist; no INCREF/DECREF for borrowed const/name. */
+	movq	OBJ_GC_NEXT(%rax), %rcx
+	movq	%rcx, SYM(gdpy_int_fl_head)(%rip)
+	decl	SYM(gdpy_int_fl_count)(%rip)
+	movl	$1, OBJ_REFCOUNT(%rax)
+	movq	%r15, OBJ_VAL(%rax)
+	movl	FRAME_SP(%r12), %ecx
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	addq	$(3*INSN_SIZE), %r14		/* skip LOAD_NAME + BINARY_SUB */
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+.Lload_const_push:
 	incl	OBJ_REFCOUNT(%rsi)
 	movl	FRAME_SP(%r12), %ecx
 	movq	%rsi, FRAME_STACK(%r12,%rcx,8)
