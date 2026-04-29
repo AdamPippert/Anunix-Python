@@ -1413,6 +1413,22 @@ SYM(gdpy_step_x86_64):
 
 	testq	%r15, %r15
 	jz	.Lcmethod_null_result
+
+	/* Fuse CALL+POP_TOP: if next opcode is POP_TOP, DECREF result in-place. */
+	movzbl	(%r14), %eax
+	cmpl	$OP_POP_TOP, %eax
+	jne	.Lcmethod_push_result
+	/* POP_TOP fusion: cfunc returned owned ref; DECREF without push. */
+	subl	$1, OBJ_REFCOUNT(%r15)
+	jnz	.Lcmethod_pop_done
+	movq	%r15, %rdi
+	call	SYM(gdpy_obj_dealloc)		/* rsp = A (16-aligned before call) */
+.Lcmethod_pop_done:
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+.Lcmethod_push_result:
 	movl	FRAME_SP(%r12), %ecx
 	movq	%r15, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
@@ -1423,11 +1439,19 @@ SYM(gdpy_step_x86_64):
 	movzbl	VM_EXC_ACTIVE(%rbx), %eax
 	testb	%al, %al
 	jnz	.Lcmethod_exception
+	/* Fuse CALL+POP_TOP for None: skip INCREF/push/DECREF of singleton. */
+	movzbl	(%r14), %eax
+	cmpl	$OP_POP_TOP, %eax
+	je	.Lcmethod_pop_none
 	leaq	SYM(gdpy_none_singleton)(%rip), %r15
 	incl	OBJ_REFCOUNT(%r15)
 	movl	FRAME_SP(%r12), %ecx
 	movq	%r15, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+.Lcmethod_pop_none:
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
 .Lcmethod_exception:
 	movl	$STEP_EXCEPTION, %eax
