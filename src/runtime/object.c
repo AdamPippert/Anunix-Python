@@ -50,6 +50,7 @@ size_t gdpy_gc_object_count = 0;
  * Exposed as non-static globals so the asm dispatch loop can inline
  * alloc/dealloc without a function call. */
 #define INT_FREELIST_CAP 4096
+#define INT_SLAB_SIZE    64	/* objects per slab malloc — reduces per-int malloc cost */
 struct gdpy_obj *gdpy_int_fl_head  = NULL;
 int              gdpy_int_fl_count = 0;
 
@@ -85,15 +86,18 @@ void gdpy_obj_dealloc(struct gdpy_obj *obj)
 	if (!obj || obj->refcount != 0)
 		return;
 
-	/* Integers are GC-untracked leaf objects — fast path via freelist */
+	/* Integers are GC-untracked leaf objects — fast path via freelist.
+	 * Slab-allocated ints have gc_prev != NULL (set at slab init to mark
+	 * them as non-individually-allocated); never call free() on them. */
 	if (obj->type == GDPY_T_INT) {
 		if (gdpy_int_fl_count < INT_FREELIST_CAP) {
 			obj->gc_next = gdpy_int_fl_head;
 			gdpy_int_fl_head  = obj;
 			gdpy_int_fl_count++;
-		} else {
+		} else if (obj->gc_prev == NULL) {
 			free(obj);
 		}
+		/* slab elements beyond cap: discard (OS reclaims at exit) */
 		return;
 	}
 
@@ -2317,13 +2321,27 @@ struct gdpy_obj *gdpy_int_new(int64_t value)
 		gdpy_int_fl_count--;
 		o->refcount = 1;
 	} else {
-		/* Fresh alloc: integers are not GC-tracked (leaf objects) */
-		o = malloc(sizeof(*o));
-		if (!o) return NULL;
+		/* Slab alloc: one malloc for INT_SLAB_SIZE objects, then push
+		 * INT_SLAB_SIZE-1 onto the freelist for the next INT_SLAB_SIZE-1
+		 * allocations — reduces malloc calls by ~64× in tight loops. */
+		struct gdpy_obj *slab = malloc((size_t)INT_SLAB_SIZE * sizeof(*slab));
+		if (!slab) return NULL;
+		for (int s = 1; s < INT_SLAB_SIZE; s++) {
+			slab[s].type     = GDPY_T_INT;
+			slab[s].refcount = 0;
+			slab[s].ops      = &gdpy_int_ops;
+			/* gc_prev = non-NULL marks this as a slab sub-element;
+			 * gdpy_obj_dealloc skips free() on non-NULL gc_prev INTs. */
+			slab[s].gc_prev  = (struct gdpy_obj *)1;
+			slab[s].gc_next  = gdpy_int_fl_head;
+			gdpy_int_fl_head = &slab[s];
+			gdpy_int_fl_count++;
+		}
+		o = &slab[0];
 		o->type     = GDPY_T_INT;
 		o->refcount = 1;
 		o->ops      = &gdpy_int_ops;
-		o->gc_prev  = NULL;
+		o->gc_prev  = (struct gdpy_obj *)1;	/* slab marker */
 		o->gc_next  = NULL;
 	}
 	o->v.i = value;
