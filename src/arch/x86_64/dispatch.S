@@ -100,6 +100,17 @@
 /* ---- struct gdpy_func offsets ----------------------------------------- */
 .set FUNC_FAST_CALL_ARGC, 44   /* int fast_call_argc: argcount+1 if fast-callable, else 0 */
 
+/* ---- struct gdpy_obj method union offsets ----------------------------- */
+.set GDPY_T_METHOD,    11       /* must match object.h */
+.set METHOD_SELF,      32       /* OBJ_VAL+0: method.self */
+.set METHOD_CFUNC,     40       /* OBJ_VAL+8: method.cfunc */
+
+/* ---- struct gdpy_vm offsets (supplemental) ----------------------------- */
+.set VM_EXC_ACTIVE,    24       /* vm->exc.active: bool at vm+8+16 */
+
+/* ---- LOAD_METHOD opcode ----------------------------------------------- */
+.set OP_LOAD_METHOD,   0x86
+
 /* ---- Step result codes ------------------------------------------------- */
 .set STEP_CONTINUE,    0
 .set STEP_RETURN,      1
@@ -1117,13 +1128,10 @@ SYM(gdpy_step_x86_64):
 	movq	(%rdx,%rax,8), %rsi	/* consts[arg] */
 	testq	%rsi, %rsi
 	jz	.Lcold_fallback		/* NULL const (should not happen) */
-
 	incl	OBJ_REFCOUNT(%rsi)
-
 	movl	FRAME_SP(%r12), %ecx
 	movq	%rsi, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
-
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
@@ -1216,9 +1224,9 @@ SYM(gdpy_step_x86_64):
 	subl	$2, %ecx
 	movq	FRAME_STACK(%r12,%rcx,8), %r13	/* r13 = callable */
 
-	/* Must be a Python function. */
+	/* Must be a Python function (or C method — handled below). */
 	cmpl	$GDPY_T_FUNCTION, OBJ_TYPE(%r13)
-	jne	.Lcall_slow
+	jne	.Lcall_maybe_method
 
 	/* fn = callable->v.func */
 	movq	OBJ_VAL(%r13), %rax		/* rax = gdpy_func* */
@@ -1303,6 +1311,127 @@ SYM(gdpy_step_x86_64):
 	movq	%r14, %r12			/* switch current frame to child */
 	movq	FRAME_PC(%r12), %r14		/* PC = start of called function */
 	jmp	.Ldispatch
+
+/* ---- C-method fast path (GDPY_T_METHOD with cfunc set, argc ≤ 4) ----
+ * Saves the gdpy_op_call → gdpy_call → VLA construction overhead
+ * (~35 cycles × 50k iterations = 1.75M cycles in list_ops).
+ *
+ * Stack layout (rsp descends from A, which is 16-aligned):
+ *   A-64..A-25:  all_args[0..4] (5 × 8 bytes = 40 bytes)
+ *   A-24..A-17:  padding (8 bytes)
+ *   A-16..A-9:   result slot (8 bytes)
+ *   A-8..A-1:    padding (8 bytes)
+ * Total: subq $64, rsp; all_args at (%rsp); result at 48(%rsp).
+ * After cfunc: addq $48 → rsp=A-16 (aligned), result at (%rsp).
+ */
+.Lcall_maybe_method:
+	cmpl	$GDPY_T_METHOD, OBJ_TYPE(%r13)
+	jne	.Lcall_slow
+	movq	METHOD_CFUNC(%r13), %rax	/* cfunc ptr */
+	testq	%rax, %rax
+	jz	.Lcall_slow			/* Python method — need slow path */
+	cmpl	$4, %r15d
+	jg	.Lcall_slow			/* too many args for inline buffer */
+
+	/* Allocate 64 bytes: all_args[0..4] at (%rsp), result at 48(%rsp). */
+	subq	$64, %rsp
+	movq	METHOD_SELF(%r13), %rcx
+	movq	%rcx, (%rsp)			/* all_args[0] = self */
+
+	/* Copy args: frame->stack[sp-argc..sp-1] → all_args[1..argc]. */
+	movl	FRAME_SP(%r12), %ecx
+	subl	%r15d, %ecx			/* ecx = first arg index on stack */
+	xorl	%edx, %edx
+.Lcmethod_copy:
+	cmpl	%r15d, %edx
+	jge	.Lcmethod_copy_done
+	movq	FRAME_STACK(%r12,%rcx,8), %rsi
+	movq	%rsi, 8(%rsp,%rdx,8)		/* all_args[1+i] = arg_i */
+	incl	%ecx
+	incl	%edx
+	jmp	.Lcmethod_copy
+.Lcmethod_copy_done:
+
+	/* Call cfunc(vm, all_args, argc+1, NULL, NULL, 0).
+	 * Save cfunc in r14 — PC already stored in FRAME_PC. */
+	movq	%rax, %r14			/* r14 = cfunc */
+	movq	%rbx, %rdi			/* arg1: vm */
+	movq	%rsp, %rsi			/* arg2: all_args */
+	leal	1(%r15d), %edx			/* arg3: argc+1 */
+	xorl	%ecx, %ecx			/* arg4: kwnames = NULL */
+	xorl	%r8d, %r8d			/* arg5: kwvalues = NULL */
+	xorl	%r9d, %r9d			/* arg6: kwc = 0 */
+	call	*%r14
+
+	/* Save result at slot 48(%rsp), then free all_args. */
+	movq	%rax, 48(%rsp)
+	addq	$48, %rsp			/* rsp = A-16 (aligned); result at (%rsp) */
+	movq	FRAME_PC(%r12), %r14		/* restore r14 = PC */
+
+	/* DECREF each positional arg from the frame stack. */
+	movl	FRAME_SP(%r12), %eax		/* eax = sp */
+	testl	%r15d, %r15d
+	jz	.Lcmethod_no_args
+	movl	%eax, %ecx
+	subl	%r15d, %ecx			/* ecx = sp-argc = first arg index */
+	xorl	%edx, %edx
+.Lcmethod_decref:
+	cmpl	%r15d, %edx
+	jge	.Lcmethod_no_args
+	movq	FRAME_STACK(%r12,%rcx,8), %rdi
+	testq	%rdi, %rdi
+	jz	.Lcmethod_decref_next
+	subl	$1, OBJ_REFCOUNT(%rdi)
+	jnz	.Lcmethod_decref_next
+	pushq	%rcx				/* save loop state (2 pushes = 16B aligned) */
+	pushq	%rdx
+	call	SYM(gdpy_obj_dealloc)		/* rsp = A-32 (aligned) */
+	popq	%rdx
+	popq	%rcx
+.Lcmethod_decref_next:
+	incl	%ecx
+	incl	%edx
+	jmp	.Lcmethod_decref
+.Lcmethod_no_args:
+	/* Pop callable + NULL + args: sp -= argc + 2.
+	 * Read FRAME_SP fresh — %eax may be trashed by gdpy_obj_dealloc above. */
+	movl	FRAME_SP(%r12), %eax
+	subl	%r15d, %eax
+	subl	$2, %eax
+	movl	%eax, FRAME_SP(%r12)
+
+	/* DECREF callable (r13). */
+	subl	$1, OBJ_REFCOUNT(%r13)
+	jnz	.Lcmethod_callable_done
+	movq	%r13, %rdi
+	call	SYM(gdpy_obj_dealloc)		/* rsp = A-16 (aligned) */
+.Lcmethod_callable_done:
+
+	/* Retrieve result, free slot. */
+	movq	(%rsp), %r15			/* r15 = result */
+	addq	$16, %rsp			/* rsp = A */
+
+	testq	%r15, %r15
+	jz	.Lcmethod_null_result
+	movl	FRAME_SP(%r12), %ecx
+	movq	%r15, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+
+.Lcmethod_null_result:
+	/* NULL result: exception if vm->exc.active, else push NONE. */
+	movzbl	VM_EXC_ACTIVE(%rbx), %eax
+	testb	%al, %al
+	jnz	.Lcmethod_exception
+	leaq	SYM(gdpy_none_singleton)(%rip), %r15
+	incl	OBJ_REFCOUNT(%r15)
+	movl	FRAME_SP(%r12), %ecx
+	movq	%r15, FRAME_STACK(%r12,%rcx,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+.Lcmethod_exception:
+	movl	$STEP_EXCEPTION, %eax
+	jmp	.Lepilogue
 
 	/* Slow path — PC already advanced; gdpy_op_call reads FRAME_PC. */
 .Lcall_slow:
@@ -1840,6 +1969,22 @@ SYM(gdpy_step_x86_64):
 	ret
 
 
+/* ==================================================================
+ * LOAD_METHOD (0x86) — warm handler: call gdpy_op_load_method directly,
+ * bypassing the gdpy_step() wrapper (~15 cycles saved per call).
+ * Hot in list_ops: "data.append" fires 50 000 times per run.
+ * ================================================================== */
+.Lop_load_method:
+	movl	1(%r14), %edx
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	movq	%rbx, %rdi
+	movq	%r12, %rsi
+	call	SYM(gdpy_op_load_method)
+	testl	%eax, %eax
+	jnz	.Lepilogue
+	jmp	.Ldispatch
+
 #ifndef __APPLE__
 	.size	gdpy_step_x86_64, .-gdpy_step_x86_64
 #endif
@@ -1903,9 +2048,15 @@ SYM(gdpy_step_x86_64):
 	.rept	12
 	.long	.Lcold_fallback         - .Ljump_table	/* 0x54–0x5f */
 	.endr
-	/* 0x60–0xfe: all cold */
-	.rept	159
-	.long	.Lcold_fallback         - .Ljump_table	/* 0x60–0xfe */
+	/* 0x60–0x85: cold */
+	.rept	38
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x60–0x85 */
+	.endr
+	/* 0x86 */
+	.long	.Lop_load_method        - .Ljump_table	/* 0x86 LOAD_METHOD */
+	/* 0x87–0xfe: cold */
+	.rept	120
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x87–0xfe */
 	.endr
 	/* 0xff */
 	.long	.Lhalt                  - .Ljump_table	/* 0xff HALT */
