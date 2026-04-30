@@ -80,6 +80,7 @@
 .set OP_COMPARE_LE,    0x23
 .set OP_POP_JUMP_IF_FALSE, 0x33
 .set OP_POP_TOP,       0x40
+.set OP_JUMP_ABSOLUTE, 0x31
 .set OP_CALL,          0x50
 .set OP_RETURN_VALUE,  0x53
 .set OP_HALT,          0xFF
@@ -1089,6 +1090,10 @@ SYM(gdpy_step_x86_64):
 	movq	CODE_BYTECODE(%rsi), %r14
 	addq	%rcx, %r14
 	movq	%r14, FRAME_PC(%r12)
+	/* Direct bypass: compare-false → LOAD_GLOBAL (fib recursive case; saves 1 dispatch per call) */
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_GLOBAL, %ecx
+	je	.Lop_load_global
 	jmp	.Ldispatch
 
 .Lload_fast_exc:
@@ -1242,6 +1247,10 @@ SYM(gdpy_step_x86_64):
 	movq	CODE_BYTECODE(%rcx), %r14
 	addq	%rax, %r14
 	movq	%r14, FRAME_PC(%r12)
+	/* Direct bypass: JUMP_ABSOLUTE → LOAD_NAME (saves dispatch table on loop back-edge) */
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_NAME, %ecx
+	je	.Lop_load_name
 	jmp	.Ldispatch
 
 /* ==================================================================
@@ -1798,6 +1807,10 @@ SYM(gdpy_step_x86_64):
 	addq	%rsi, OBJ_VAL(%rax)		/* x->v.i += const_val */
 	addq	$(3*INSN_SIZE), %r14		/* advance past LOAD_CONST+BINARY_ADD+STORE_NAME */
 	movq	%r14, FRAME_PC(%r12)
+	/* Direct bypass: pattern B → JUMP_ABSOLUTE (saves dispatch table lookup on loop back-edge) */
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_JUMP_ABSOLUTE, %ecx
+	je	.Lop_jump_absolute
 	jmp	.Ldispatch
 
 	.balign	64
@@ -1814,6 +1827,10 @@ SYM(gdpy_step_x86_64):
 	movq	%rcx, OBJ_VAL(%rax)		/* x->v.i += y->v.i */
 	addq	$(3*INSN_SIZE), %r14		/* advance past LOAD_NAME Y+BINARY_ADD+STORE_NAME */
 	movq	%r14, FRAME_PC(%r12)
+	/* Direct bypass: pattern A → LOAD_NAME (saves dispatch table lookup) */
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_NAME, %ecx
+	je	.Lop_load_name
 	jmp	.Ldispatch
 
 	.balign	64
@@ -1847,6 +1864,10 @@ SYM(gdpy_step_x86_64):
 	/* True (X < C): continue into loop body. */
 	addq	$(3*INSN_SIZE), %r14		/* skip LOAD_CONST+COMPARE_LT+POP_JUMP */
 	movq	%r14, FRAME_PC(%r12)
+	/* Direct bypass: pattern C → LOAD_NAME (saves dispatch table lookup into loop body) */
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_NAME, %ecx
+	je	.Lop_load_name
 	jmp	.Ldispatch
 .Lload_name_cmp_false:
 	/* False (X >= C): jump to POP_JUMP_IF_FALSE target (absolute offset). */
