@@ -175,6 +175,7 @@ SYM(gdpy_step_x86_64):
 	movq	CODE_CONSTS(%rax), %rcx
 	movq	%rcx, SYM(gdpy_module_consts)(%rip)	/* cache consts ptr for Pattern B/C */
 	movq	CODE_BYTECODE(%rax), %rcx	/* code->code */
+	movq	%rcx, SYM(gdpy_module_bytecode)(%rip)	/* cache bytecode base for JUMP_ABSOLUTE */
 	movq	CODE_CODELEN(%rax), %rdx	/* code->codelen */
 	addq	%rcx, %rdx		/* end = code->code + codelen */
 	cmpq	%rdx, %r14		/* pc >= end? */
@@ -1256,8 +1257,7 @@ SYM(gdpy_step_x86_64):
  * ================================================================== */
 .Lop_jump_absolute:
 	movl	1(%r14), %eax
-	movq	FRAME_CODE(%r12), %rcx
-	movq	CODE_BYTECODE(%rcx), %r14
+	movq	SYM(gdpy_module_bytecode)(%rip), %r14
 	addq	%rax, %r14
 	movq	%r14, FRAME_PC(%r12)
 	/* Direct bypass: JUMP_ABSOLUTE → LOAD_NAME (saves dispatch table on loop back-edge) */
