@@ -1402,6 +1402,67 @@ SYM(gdpy_step_x86_64):
 	cmpl	$4, %r15d
 	jg	.Lcall_slow			/* too many args for inline buffer */
 
+	/* ---- Inline list.append: argc==1 and cfunc matches gdpy_la_ic[2] ----
+	 * Skips 64B stack alloc, arg-copy, indirect cfunc call, and result
+	 * handling by inlining items[len]=arg + method freelist return.
+	 * Falls back to generic path for realloc, IC miss, or argc != 1.     */
+	cmpl	$1, %r15d
+	jne	.Lcmethod_buf_start		/* argc != 1 */
+	leaq	SYM(gdpy_la_ic)(%rip), %rcx
+	movq	16(%rcx), %rcx			/* rcx = IC.cfunc */
+	testq	%rcx, %rcx
+	jz	.Lcmethod_buf_start		/* IC not yet populated */
+	cmpq	%rcx, %rax			/* method.cfunc == IC.cfunc? */
+	jne	.Lcmethod_buf_start
+	movq	METHOD_SELF(%r13), %rsi		/* rsi = list */
+	movq	OBJ_VAL+8(%rsi), %rdx		/* rdx = list.len */
+	cmpq	OBJ_VAL+16(%rsi), %rdx		/* len >= cap? */
+	jge	.Lcmethod_buf_start		/* realloc needed — fall back */
+	movl	FRAME_SP(%r12), %ecx
+	subl	$1, %ecx			/* ecx = sp-1 (index of the one arg) */
+	movq	FRAME_STACK(%r12,%rcx,8), %r10	/* r10 = arg (steal ref from stack) */
+	movq	OBJ_VAL(%rsi), %r9		/* r9 = list.items */
+	movq	%r10, (%r9,%rdx,8)		/* items[len] = arg (own the stack ref) */
+	incq	%rdx
+	movq	%rdx, OBJ_VAL+8(%rsi)		/* list.len++ */
+	subl	$3, FRAME_SP(%r12)		/* pop callable + NULL + arg */
+	subl	$1, OBJ_REFCOUNT(%rsi)		/* DECREF list (fastlocals keeps it alive) */
+	movq	$0, METHOD_SELF(%r13)		/* clear method.self */
+	/* Return method to freelist (mirrors gdpy_obj_dealloc METHOD path) */
+	movl	SYM(gdpy_method_fl_count)(%rip), %ecx
+	cmpl	$METHOD_FL_CAP, %ecx
+	jge	.Linline_append_full
+	movq	SYM(gdpy_method_fl_head)(%rip), %rcx
+	movq	%rcx, OBJ_GC_NEXT(%r13)
+	movq	%r13, SYM(gdpy_method_fl_head)(%rip)
+	incl	SYM(gdpy_method_fl_count)(%rip)
+.Linline_append_done:
+	/* r14 already advanced past CALL at handler entry — read next opcode. */
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_POP_TOP, %ecx
+	je	.Linline_append_pop
+	/* Result is None — push singleton */
+	leaq	SYM(gdpy_none_singleton)(%rip), %rcx
+	incl	OBJ_REFCOUNT(%rcx)
+	movl	FRAME_SP(%r12), %eax
+	movq	%rcx, FRAME_STACK(%r12,%rax,8)
+	incl	FRAME_SP(%r12)
+	jmp	.Ldispatch
+.Linline_append_pop:
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_NAME, %ecx
+	je	.Lop_load_name
+	jmp	.Ldispatch
+.Linline_append_full:
+	/* Freelist full — call dealloc (refcount already 1, set to 0 first) */
+	movl	$0, OBJ_REFCOUNT(%r13)
+	movq	%r13, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	jmp	.Linline_append_done
+
+.Lcmethod_buf_start:
 	/* Allocate 64 bytes: all_args[0..4] at (%rsp), result at 48(%rsp). */
 	subq	$64, %rsp
 	movq	METHOD_SELF(%r13), %rcx
