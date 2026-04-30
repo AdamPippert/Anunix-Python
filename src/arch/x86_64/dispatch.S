@@ -1548,6 +1548,61 @@ SYM(gdpy_step_x86_64):
 	movl	%ecx, FRAME_SP(%r12)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
+	/* Extended fusion: LOAD_FAST+LOAD_CONST+BINARY_SUB follows PUSH_NULL?
+	 * Fuses 5 opcodes into 1 dispatch; saves 1 more dispatch per fib call. */
+	movzbq	0(%r14), %r8
+	cmpl	$OP_LOAD_FAST, %r8d
+	jne	.Ldispatch
+	movzbq	INSN_SIZE(%r14), %r8
+	cmpl	$OP_LOAD_CONST, %r8d
+	jne	.Ldispatch
+	movzbq	(2*INSN_SIZE)(%r14), %r8
+	cmpl	$OP_BINARY_SUB, %r8d
+	jne	.Ldispatch
+	movl	1(%r14), %eax			/* LOAD_FAST arg (n index) */
+	movq	FRAME_CODE(%r12), %r8
+	cmpl	CODE_NVARNAMES(%r8), %eax	/* bounds check */
+	jae	.Ldispatch
+	movq	FRAME_FASTLOCALS(%r12,%rax,8), %r13	/* r13 = n obj */
+	testq	%r13, %r13
+	jz	.Ldispatch
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%r13)
+	jne	.Ldispatch
+	movl	(INSN_SIZE+1)(%r14), %eax	/* LOAD_CONST arg (const index) */
+	movq	CODE_CONSTS(%r8), %r8		/* r8 = consts array */
+	movq	(%r8,%rax,8), %r8		/* r8 = const_obj */
+	testq	%r8, %r8
+	jz	.Ldispatch
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%r8)
+	jne	.Ldispatch
+	movq	OBJ_VAL(%r13), %r15		/* r15 = n value */
+	subq	OBJ_VAL(%r8), %r15		/* r15 = n - const */
+	cmpq	$INT_CACHE_MAX, %r15
+	jg	.Lglobal_sub_freelist
+	leaq	INT_CACHE_BIAS(%r15), %r8
+	cmpq	$INT_CACHE_SLOTS, %r8
+	ja	.Ldispatch			/* result < -5: bail */
+	leaq	SYM(gdpy_int_cache)(%rip), %rax
+	movq	(%rax,%r8,8), %rax
+	testq	%rax, %rax
+	jz	.Ldispatch			/* cache cold: bail */
+	incl	OBJ_REFCOUNT(%rax)
+	jmp	.Lglobal_sub_push
+.Lglobal_sub_freelist:
+	movq	SYM(gdpy_int_fl_head)(%rip), %rax
+	testq	%rax, %rax
+	jz	.Ldispatch
+	movq	OBJ_GC_NEXT(%rax), %r13
+	movq	%r13, SYM(gdpy_int_fl_head)(%rip)
+	decl	SYM(gdpy_int_fl_count)(%rip)
+	movl	$1, OBJ_REFCOUNT(%rax)
+	movq	%r15, OBJ_VAL(%rax)
+.Lglobal_sub_push:
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)	/* push at stack[sp] (ecx=sp after NULL) */
+	incl	%ecx
+	movl	%ecx, FRAME_SP(%r12)
+	addq	$(3*INSN_SIZE), %r14		/* skip LOAD_FAST+LOAD_CONST+BINARY_SUB */
+	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
 
 .Lload_global_no_cache:
