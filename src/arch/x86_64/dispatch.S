@@ -377,6 +377,8 @@ SYM(gdpy_step_x86_64):
 	movzbq	0(%r14), %rcx
 	cmpl	$OP_LOAD_GLOBAL, %ecx
 	je	.Lop_load_global
+	cmpl	$OP_BINARY_ADD, %ecx
+	je	.Lop_binary_add
 	jmp	.Ldispatch
 .Lbadd_ret_dealloc:
 	pushq	%rcx				/* save nvarnames — keeps 16-byte align */
@@ -1068,6 +1070,8 @@ SYM(gdpy_step_x86_64):
 	movzbq	0(%r14), %rcx
 	cmpl	$OP_LOAD_GLOBAL, %ecx
 	je	.Lop_load_global
+	cmpl	$OP_BINARY_ADD, %ecx
+	je	.Lop_binary_add
 	jmp	.Ldispatch
 
 .Lfuse6_dealloc_local:
