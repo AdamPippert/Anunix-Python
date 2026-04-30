@@ -1189,6 +1189,8 @@ static int list_sort_cmp(const void *a, const void *b)
 {
 	struct gdpy_obj *oa = *(struct gdpy_obj *const *)a;
 	struct gdpy_obj *ob = *(struct gdpy_obj *const *)b;
+	if (__builtin_expect(oa->type == GDPY_T_INT && ob->type == GDPY_T_INT, 1))
+		return (oa->v.i > ob->v.i) - (oa->v.i < ob->v.i);
 	if (list_obj_lt(oa, ob)) return -1;
 	if (list_obj_lt(ob, oa)) return  1;
 	return 0;
