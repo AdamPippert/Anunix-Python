@@ -172,6 +172,8 @@ SYM(gdpy_step_x86_64):
 	/* Load and bounds-check PC. */
 	movq	FRAME_PC(%r12), %r14	/* pc */
 	movq	FRAME_CODE(%r12), %rax	/* frame->code */
+	movq	CODE_CONSTS(%rax), %rcx
+	movq	%rcx, SYM(gdpy_module_consts)(%rip)	/* cache consts ptr for Pattern B/C */
 	movq	CODE_BYTECODE(%rax), %rcx	/* code->code */
 	movq	CODE_CODELEN(%rax), %rdx	/* code->codelen */
 	addq	%rcx, %rdx		/* end = code->code + codelen */
@@ -1874,8 +1876,7 @@ SYM(gdpy_step_x86_64):
 
 	/* Pattern B: LOAD_NAME X + LOAD_CONST C + BINARY_ADD + STORE_NAME X (x += c) */
 	movl	1(%r14), %ecx			/* const index C */
-	movq	FRAME_CODE(%r12), %rsi
-	movq	CODE_CONSTS(%rsi), %rsi
+	movq	SYM(gdpy_module_consts)(%rip), %rsi
 	movq	(%rsi,%rcx,8), %rsi		/* const_obj */
 	testq	%rsi, %rsi
 	jz	.Lload_name_incref_push
@@ -1930,8 +1931,7 @@ SYM(gdpy_step_x86_64):
 	movq	OBJ_VAL(%rax), %rcx		/* X->v.i */
 	/* Load const C value. */
 	movl	1(%r14), %r15d			/* const index */
-	movq	FRAME_CODE(%r12), %rsi
-	movq	CODE_CONSTS(%rsi), %rsi
+	movq	SYM(gdpy_module_consts)(%rip), %rsi
 	movq	(%rsi,%r15,8), %rsi		/* const_obj */
 	testq	%rsi, %rsi
 	jz	.Lload_name_incref_push

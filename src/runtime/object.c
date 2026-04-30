@@ -60,6 +60,10 @@ int              gdpy_int_fl_count = 0;
 struct gdpy_obj *gdpy_method_fl_head  = NULL;
 int              gdpy_method_fl_count = 0;
 
+/* Cached pointer to module code object's consts array — set at asm entry, used
+ * by Pattern B/C to avoid FRAME_CODE→CODE_CONSTS load chain per iteration. */
+struct gdpy_obj **gdpy_module_consts = NULL;
+
 /* Inline method cache for the asm LOAD_METHOD handler.
  * Layout: [ops, name, cfunc, mname] — 4 × 8 bytes = 32 bytes.
  * Indexed as: [0]=ops, [1]=name char*, [2]=cfunc, [3]=mname */
