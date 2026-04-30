@@ -374,6 +374,9 @@ SYM(gdpy_step_x86_64):
 	movl	FRAME_SP(%r12), %ecx
 	movq	%r13, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_GLOBAL, %ecx
+	je	.Lop_load_global
 	jmp	.Ldispatch
 .Lbadd_ret_dealloc:
 	pushq	%rcx				/* save nvarnames — keeps 16-byte align */
@@ -1062,6 +1065,9 @@ SYM(gdpy_step_x86_64):
 	movl	FRAME_SP(%r12), %ecx
 	movq	%r13, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_GLOBAL, %ecx
+	je	.Lop_load_global
 	jmp	.Ldispatch
 
 .Lfuse6_dealloc_local:
