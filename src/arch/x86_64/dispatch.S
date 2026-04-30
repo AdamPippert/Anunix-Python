@@ -117,8 +117,9 @@
 /* ---- struct gdpy_vm offsets (supplemental) ----------------------------- */
 .set VM_EXC_ACTIVE,    24       /* vm->exc.active: bool at vm+8+16 */
 
-/* ---- LOAD_METHOD opcode ----------------------------------------------- */
+/* ---- LOAD_METHOD / LOAD_ATTR opcodes ---------------------------------- */
 .set OP_LOAD_METHOD,   0x86
+.set OP_LOAD_ATTR,     0x80
 
 /* ---- Step result codes ------------------------------------------------- */
 .set STEP_CONTINUE,    0
@@ -2326,6 +2327,109 @@ SYM(gdpy_step_x86_64):
 .Lload_method_done:
 	jmp	.Ldispatch
 
+/* ================================================================
+ * LOAD_ATTR (0x80) — inline IC: handle repeated same-type attribute
+ * access (e.g. data.append called 50 000×).
+ *
+ * LOAD_ATTR pops obj and pushes result — reference is transferred from
+ * stack slot to method.self (no INCREF needed on IC hit path).
+ *
+ * IC layout (gdpy_la_ic[4]): [0]=ops [1]=name_ptr [2]=cfunc [3]=mname
+ * ================================================================== */
+	.balign	64
+.Lop_load_attr:
+	movl	1(%r14), %r15d			/* r15 = arg */
+	movl	FRAME_SP(%r12), %eax		/* eax = sp */
+	leal	-1(%eax), %ecx			/* ecx = sp-1 */
+	movq	FRAME_STACK(%r12,%rcx,8), %r13	/* r13 = TOS obj */
+	testq	%r13, %r13
+	jz	.Lload_attr_c_call
+
+	movq	OBJ_OPS(%r13), %r10		/* r10 = obj->ops */
+	testq	%r10, %r10
+	jz	.Lload_attr_c_call
+
+	leaq	SYM(gdpy_la_ic)(%rip), %r8	/* r8 = &IC */
+	cmpq	(%r8), %r10			/* obj->ops == IC[0]? */
+	jne	.Lload_attr_c_call
+
+	movq	FRAME_CODE(%r12), %r9
+	movq	CODE_NAMES(%r9), %r9		/* r9 = code->names */
+	movq	(%r9,%r15,8), %r9		/* r9 = names[arg] */
+	cmpq	8(%r8), %r9			/* names[arg] == IC[1]? */
+	jne	.Lload_attr_c_call
+
+	movq	16(%r8), %r9			/* r9 = IC.cfunc */
+	testq	%r9, %r9
+	jz	.Lload_attr_c_call
+
+	movq	SYM(gdpy_method_fl_head)(%rip), %rsi
+	testq	%rsi, %rsi
+	jz	.Lload_attr_c_call
+
+	movq	OBJ_GC_NEXT(%rsi), %r10
+	movq	%r10, SYM(gdpy_method_fl_head)(%rip)
+	decl	SYM(gdpy_method_fl_count)(%rip)
+
+	movl	$1, OBJ_REFCOUNT(%rsi)
+	movq	$0, OBJ_GC_NEXT(%rsi)
+	movq	$0, OBJ_GC_PREV(%rsi)
+
+	/* Transfer ref: stack→method.self (no INCREF; LOAD_ATTR pops obj) */
+	movq	%r13, METHOD_SELF(%rsi)
+	movq	%r9,  METHOD_CFUNC(%rsi)
+	movq	$0,   METHOD_FUNC(%rsi)
+	movq	24(%r8), %r10
+	movq	%r10, METHOD_NAME_OFF(%rsi)
+
+	movq	%rsi, FRAME_STACK(%r12,%rcx,8)	/* replace TOS */
+
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_PUSH_NULL, %ecx
+	je	.Lop_push_null
+	jmp	.Ldispatch
+
+.Lload_attr_c_call:
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	movq	%rbx, %rdi
+	movq	%r12, %rsi
+	movl	%r15d, %edx
+	call	SYM(gdpy_op_load_attr)
+	testl	%eax, %eax
+	jnz	.Lepilogue
+
+	/* IC update via method.self (safe: method holds a live ref to self) */
+	movl	FRAME_SP(%r12), %eax
+	leal	-1(%eax), %ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %r9	/* new TOS = method */
+	testq	%r9, %r9
+	jz	.Lload_attr_done
+	cmpl	$GDPY_T_METHOD, OBJ_TYPE(%r9)
+	jne	.Lload_attr_done
+	movq	METHOD_CFUNC(%r9), %rsi
+	testq	%rsi, %rsi
+	jz	.Lload_attr_done
+	movq	METHOD_SELF(%r9), %r10		/* method.self (live ref) */
+	testq	%r10, %r10
+	jz	.Lload_attr_done
+	movq	OBJ_OPS(%r10), %r10		/* obj->ops */
+	testq	%r10, %r10
+	jz	.Lload_attr_done
+	movq	FRAME_CODE(%r12), %rax
+	movq	CODE_NAMES(%rax), %rax
+	movq	(%rax,%r15,8), %rax		/* names[arg] */
+	leaq	SYM(gdpy_la_ic)(%rip), %r8
+	movq	%r10, (%r8)			/* IC[0] = obj->ops */
+	movq	%rax, 8(%r8)			/* IC[1] = name ptr */
+	movq	%rsi, 16(%r8)			/* IC[2] = cfunc */
+	movq	METHOD_NAME_OFF(%r9), %rax
+	movq	%rax, 24(%r8)			/* IC[3] = mname */
+.Lload_attr_done:
+	jmp	.Ldispatch
+
 #ifndef __APPLE__
 	.size	gdpy_step_x86_64, .-gdpy_step_x86_64
 #endif
@@ -2389,9 +2493,15 @@ SYM(gdpy_step_x86_64):
 	.rept	12
 	.long	.Lcold_fallback         - .Ljump_table	/* 0x54–0x5f */
 	.endr
-	/* 0x60–0x85: cold */
-	.rept	38
-	.long	.Lcold_fallback         - .Ljump_table	/* 0x60–0x85 */
+	/* 0x60–0x7f: cold */
+	.rept	32
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x60–0x7f */
+	.endr
+	/* 0x80 */
+	.long	.Lop_load_attr          - .Ljump_table	/* 0x80 LOAD_ATTR */
+	/* 0x81–0x85: cold */
+	.rept	5
+	.long	.Lcold_fallback         - .Ljump_table	/* 0x81–0x85 */
 	.endr
 	/* 0x86 */
 	.long	.Lop_load_method        - .Ljump_table	/* 0x86 LOAD_METHOD */

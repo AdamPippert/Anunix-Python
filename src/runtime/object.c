@@ -64,6 +64,7 @@ int              gdpy_method_fl_count = 0;
  * Layout: [ops, name, cfunc, mname] — 4 × 8 bytes = 32 bytes.
  * Indexed as: [0]=ops, [1]=name char*, [2]=cfunc, [3]=mname */
 void *gdpy_lm_ic[4];
+void *gdpy_la_ic[4]; /* LOAD_ATTR IC: [ops, name, cfunc, mname] */
 
 /* ---------- allocation ----------------------------------------------- */
 

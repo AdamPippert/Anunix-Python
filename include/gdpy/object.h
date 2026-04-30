@@ -417,6 +417,7 @@ extern struct gdpy_obj *gdpy_int_cache[262]; /* indices 0–261 → values -5..2
 extern struct gdpy_obj *gdpy_method_fl_head;
 extern int              gdpy_method_fl_count;
 extern void            *gdpy_lm_ic[4]; /* [ops, name, cfunc, mname] */
+extern void            *gdpy_la_ic[4]; /* [ops, name, cfunc, mname] — LOAD_ATTR IC */
 
 /* ---------- object construction --------------------------------------- */
 
