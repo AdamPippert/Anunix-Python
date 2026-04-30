@@ -1692,6 +1692,9 @@ SYM(gdpy_step_x86_64):
 .Lglobal_call_enter:
 	movq	VM_FRAME(%rbx), %r12		/* reload child (safe: dealloc can't touch vm->frame) */
 	movq	FRAME_PC(%r12), %r14
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_FAST, %ecx
+	je	.Lop_load_fast
 	jmp	.Ldispatch
 .Lglobal_sub_push_slow:
 	movq	%rax, FRAME_STACK(%r12,%rcx,8)	/* push n-k at stack[sp] */
