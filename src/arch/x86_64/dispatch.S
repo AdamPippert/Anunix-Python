@@ -80,6 +80,7 @@
 .set OP_COMPARE_LE,    0x23
 .set OP_POP_JUMP_IF_FALSE, 0x33
 .set OP_POP_TOP,       0x40
+.set OP_CALL,          0x50
 .set OP_RETURN_VALUE,  0x53
 .set OP_HALT,          0xFF
 
@@ -1605,7 +1606,80 @@ SYM(gdpy_step_x86_64):
 	movl	$1, OBJ_REFCOUNT(%rax)
 	movq	%r15, OBJ_VAL(%rax)
 .Lglobal_sub_push:
-	movq	%rax, FRAME_STACK(%r12,%rcx,8)	/* push at stack[sp] (ecx=sp after NULL) */
+	/* --- 6-op fusion: absorb CALL 1 into this dispatch (saves 1 CALL dispatch
+	 * per recursive fib call; ~2.69M dispatches × 7.4 ns ≈ 20 ms on fib).
+	 * At this point:
+	 *   %rax = n-k int obj (refcount=1, not yet on stack)
+	 *   %rcx = parent sp after func+NULL pushed (ecx = orig_sp+2)
+	 *   %r14 = PC → LOAD_FAST (before the 3-op skip)
+	 *   func  = FRAME_STACK[ecx-2], incref'd at gvcache hit (line ~1544)
+	 */
+	movzbq	(3*INSN_SIZE)(%r14), %r9
+	cmpl	$OP_CALL, %r9d
+	jne	.Lglobal_sub_push_slow
+	movl	(3*INSN_SIZE+1)(%r14), %r9d	/* CALL arg = argc */
+	cmpl	$1, %r9d
+	jne	.Lglobal_sub_push_slow
+	/* Recover callable from stack[ecx-2] */
+	leal	-2(%ecx), %r9d
+	movq	FRAME_STACK(%r12,%r9,8), %r13	/* r13 = callable */
+	cmpl	$GDPY_T_FUNCTION, OBJ_TYPE(%r13)
+	jne	.Lglobal_sub_push_slow
+	movq	OBJ_VAL(%r13), %r10		/* r10 = gdpy_func* */
+	cmpl	$2, FUNC_FAST_CALL_ARGC(%r10)	/* fast-callable argc=1? */
+	jne	.Lglobal_sub_push_slow
+	movl	SYM(gdpy_frame_pool_size)(%rip), %r11d
+	testl	%r11d, %r11d
+	jz	.Lglobal_sub_push_slow
+	/* Allocate child frame from pool */
+	decl	%r11d
+	leaq	SYM(gdpy_frame_pool)(%rip), %r9
+	movq	(%r9,%r11,8), %r9		/* r9 = new frame */
+	movl	%r11d, SYM(gdpy_frame_pool_size)(%rip)
+	/* Build child frame */
+	movq	0(%r10), %rsi			/* rsi = code */
+	movq	8(%r10), %rdx			/* rdx = fn->globals */
+	movl	$0, FRAME_SP(%r9)
+	movq	%r12, FRAME_BACK(%r9)
+	movq	%rsi, FRAME_CODE(%r9)
+	movq	CODE_BYTECODE(%rsi), %r10
+	movq	%r10, FRAME_PC(%r9)
+	movq	%rdx, FRAME_GLOBALS(%r9)
+	movq	$0, FRAME_LOCALS(%r9)
+	movq	VM_BUILTINS(%rbx), %r10
+	movq	%r10, FRAME_BUILTINS(%r9)
+	/* Zero fastlocals[1..nvarnames-1] */
+	movl	CODE_NVARNAMES(%rsi), %r10d
+	cmpl	$1, %r10d
+	jle	.Lglobal_call_init_arg
+	movl	$1, %r11d
+.Lglobal_call_zero_extra:
+	movq	$0, FRAME_FASTLOCALS(%r9,%r11,8)
+	incl	%r11d
+	cmpl	%r10d, %r11d
+	jl	.Lglobal_call_zero_extra
+.Lglobal_call_init_arg:
+	/* fastlocals[0] = n-k (ownership transfer; refcount=1 already) */
+	movq	%rax, FRAME_FASTLOCALS(%r9)
+	/* Pop func+NULL from parent stack (n-k was never pushed to parent) */
+	leal	-2(%ecx), %eax
+	movl	%eax, FRAME_SP(%r12)
+	/* Parent PC = instruction after LOAD_FAST+LOAD_CONST+BINARY_SUB+CALL */
+	addq	$(4*INSN_SIZE), %r14
+	movq	%r14, FRAME_PC(%r12)
+	/* vm->frame = child frame */
+	movq	%r9, VM_FRAME(%rbx)
+	/* DECREF callable (was incref'd when pushed to parent stack) */
+	subl	$1, OBJ_REFCOUNT(%r13)
+	jnz	.Lglobal_call_enter
+	movq	%r13, %rdi
+	call	SYM(gdpy_obj_dealloc)
+.Lglobal_call_enter:
+	movq	VM_FRAME(%rbx), %r12		/* reload child (safe: dealloc can't touch vm->frame) */
+	movq	FRAME_PC(%r12), %r14
+	jmp	.Ldispatch
+.Lglobal_sub_push_slow:
+	movq	%rax, FRAME_STACK(%r12,%rcx,8)	/* push n-k at stack[sp] */
 	incl	%ecx
 	movl	%ecx, FRAME_SP(%r12)
 	addq	$(3*INSN_SIZE), %r14		/* skip LOAD_FAST+LOAD_CONST+BINARY_SUB */
