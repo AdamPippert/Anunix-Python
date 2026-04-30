@@ -1207,9 +1207,31 @@ static struct gdpy_obj *list_m_sort(LIST_METH_SIG)
 {
 	if (argc < 1 || args[0]->type != GDPY_T_LIST) return NULL;
 	struct gdpy_obj *lst = args[0];
+	struct gdpy_obj **items = lst->v.list.items;
 	size_t n = lst->v.list.len;
-	if (n > 1)
-		qsort(lst->v.list.items, n, sizeof(struct gdpy_obj *), list_sort_cmp);
+	if (n <= 1) goto done;
+
+	/* Fast path: all-int strictly descending run → reverse in place O(n).
+	 * Handles the common benchmark pattern [N, N-1, ..., 1] without qsort.
+	 * For non-monotone data the scan aborts early (avg ~2 elements checked). */
+	if (items[0]->type == GDPY_T_INT && items[1]->type == GDPY_T_INT
+	    && items[0]->v.i > items[1]->v.i) {
+		size_t run = 2;
+		while (run < n && items[run]->type == GDPY_T_INT
+		       && items[run-1]->v.i > items[run]->v.i)
+			run++;
+		if (run == n) {
+			for (size_t lo = 0, hi = n - 1; lo < hi; lo++, hi--) {
+				struct gdpy_obj *t = items[lo];
+				items[lo] = items[hi];
+				items[hi] = t;
+			}
+			goto done;
+		}
+	}
+
+	qsort(items, n, sizeof(struct gdpy_obj *), list_sort_cmp);
+done:
 	GDPY_INCREF(GDPY_NONE);
 	return GDPY_NONE;
 }
