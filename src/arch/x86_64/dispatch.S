@@ -104,6 +104,13 @@
 .set GDPY_T_METHOD,    11       /* must match object.h */
 .set METHOD_SELF,      32       /* OBJ_VAL+0: method.self */
 .set METHOD_CFUNC,     40       /* OBJ_VAL+8: method.cfunc */
+.set METHOD_FUNC,      48       /* OBJ_VAL+16: method.func */
+.set METHOD_NAME_OFF,  56       /* OBJ_VAL+24: method.name */
+.set OBJ_GC_PREV,      24       /* struct gdpy_obj *gc_prev */
+.set METHOD_FL_CAP,    64       /* METHOD_FREELIST_CAP (must match object.c) */
+
+/* ---- struct gdpy_code names array offset ------------------------------ */
+.set CODE_NAMES,       80       /* char **names (after filename,name,ints,flags,pad,code,codelen,consts,nconsts,pad) */
 
 /* ---- struct gdpy_vm offsets (supplemental) ----------------------------- */
 .set VM_EXC_ACTIVE,    24       /* vm->exc.active: bool at vm+8+16 */
@@ -2090,19 +2097,116 @@ SYM(gdpy_step_x86_64):
 
 
 /* ==================================================================
- * LOAD_METHOD (0x86) — warm handler: call gdpy_op_load_method directly,
- * bypassing the gdpy_step() wrapper (~15 cycles saved per call).
- * Hot in list_ops: "data.append" fires 50 000 times per run.
+ * LOAD_METHOD (0x86) — inline IC: avoid all C calls on repeated same-type
+ * same-name lookups (e.g. list.append called 50 000×).
+ *
+ * IC layout (gdpy_lm_ic[4]): [0]=ops [1]=name_ptr [2]=cfunc [3]=mname
+ * IC hit path: pop freelist method obj, fill fields, replace TOS.
+ * IC miss path: call C, then update IC from result.
+ *
+ * Register use (no C calls on fast path — all caller-saved freely used):
+ *   %r13 = TOS obj (callee-saved; survives across miss C-call for IC update)
+ *   %r15 = arg    (callee-saved; survives across miss C-call for IC update)
+ *   %r8  = &gdpy_lm_ic
+ *   %r9  = IC.cfunc / code->names ptr
+ *   %rsi = freelist head / method obj
+ *   %rax, %rcx, %rdx, %r10 = scratch
  * ================================================================== */
+	.balign	64
 .Lop_load_method:
-	movl	1(%r14), %edx
+	movl	1(%r14), %r15d			/* r15 = arg (callee-saved) */
+	movl	FRAME_SP(%r12), %eax		/* eax = sp */
+	leal	-1(%eax), %ecx			/* ecx = sp-1 */
+	movq	FRAME_STACK(%r12,%rcx,8), %r13	/* r13 = TOS obj (callee-saved) */
+	testq	%r13, %r13
+	jz	.Lload_method_c_call
+
+	movq	OBJ_OPS(%r13), %r10		/* r10 = obj->ops */
+	testq	%r10, %r10
+	jz	.Lload_method_c_call
+
+	leaq	SYM(gdpy_lm_ic)(%rip), %r8	/* r8 = &IC */
+	cmpq	(%r8), %r10			/* obj->ops == IC[0]? */
+	jne	.Lload_method_c_call
+
+	movq	FRAME_CODE(%r12), %r9
+	movq	CODE_NAMES(%r9), %r9		/* r9 = code->names */
+	movq	(%r9,%r15,8), %r9		/* r9 = names[arg] */
+	cmpq	8(%r8), %r9			/* names[arg] == IC[1]? */
+	jne	.Lload_method_c_call
+
+	movq	16(%r8), %r9			/* r9 = IC.cfunc */
+	testq	%r9, %r9
+	jz	.Lload_method_c_call
+
+	/* IC hit — pop method from freelist */
+	movq	SYM(gdpy_method_fl_head)(%rip), %rsi
+	testq	%rsi, %rsi
+	jz	.Lload_method_c_call
+
+	movq	OBJ_GC_NEXT(%rsi), %r10	/* r10 = new freelist head */
+	movq	%r10, SYM(gdpy_method_fl_head)(%rip)
+	decl	SYM(gdpy_method_fl_count)(%rip)
+
+	/* Init method obj fields */
+	movl	$1, OBJ_REFCOUNT(%rsi)
+	movq	$0, OBJ_GC_NEXT(%rsi)
+	movq	$0, OBJ_GC_PREV(%rsi)
+
+	/* INCREF(self) */
+	incl	OBJ_REFCOUNT(%r13)
+
+	/* Set method.self, cfunc, func=NULL, name */
+	movq	%r13, METHOD_SELF(%rsi)
+	movq	%r9,  METHOD_CFUNC(%rsi)
+	movq	$0,   METHOD_FUNC(%rsi)
+	movq	24(%r8), %r10
+	movq	%r10, METHOD_NAME_OFF(%rsi)
+
+	/* Replace TOS: stack[sp-1] was obj, now method obj */
+	movq	%rsi, FRAME_STACK(%r12,%rcx,8)
+
+	addq	$INSN_SIZE, %r14
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+	/* IC miss: fall back to C, then update IC from result */
+.Lload_method_c_call:
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
 	movq	%rbx, %rdi
 	movq	%r12, %rsi
+	movl	%r15d, %edx			/* arg */
 	call	SYM(gdpy_op_load_method)
 	testl	%eax, %eax
 	jnz	.Lepilogue
+
+	/* Try IC update: r13=orig_obj (callee-saved), r15=arg (callee-saved) */
+	testq	%r13, %r13
+	jz	.Lload_method_done
+	movq	OBJ_OPS(%r13), %r10		/* r10 = obj->ops */
+	testq	%r10, %r10
+	jz	.Lload_method_done
+	movl	FRAME_SP(%r12), %eax
+	leal	-1(%eax), %ecx
+	movq	FRAME_STACK(%r12,%rcx,8), %r9	/* r9 = new TOS (method obj) */
+	testq	%r9, %r9
+	jz	.Lload_method_done
+	cmpl	$GDPY_T_METHOD, OBJ_TYPE(%r9)
+	jne	.Lload_method_done
+	movq	METHOD_CFUNC(%r9), %rsi		/* rsi = cfunc */
+	testq	%rsi, %rsi
+	jz	.Lload_method_done
+	movq	FRAME_CODE(%r12), %rax
+	movq	CODE_NAMES(%rax), %rax
+	movq	(%rax,%r15,8), %rax		/* rax = names[arg] */
+	leaq	SYM(gdpy_lm_ic)(%rip), %r8
+	movq	%r10, (%r8)			/* IC[0] = obj->ops */
+	movq	%rax, 8(%r8)			/* IC[1] = name ptr */
+	movq	%rsi, 16(%r8)			/* IC[2] = cfunc */
+	movq	METHOD_NAME_OFF(%r9), %rax
+	movq	%rax, 24(%r8)			/* IC[3] = mname */
+.Lload_method_done:
 	jmp	.Ldispatch
 
 #ifndef __APPLE__

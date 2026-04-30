@@ -54,10 +54,16 @@ size_t gdpy_gc_object_count = 0;
 struct gdpy_obj *gdpy_int_fl_head  = NULL;
 int              gdpy_int_fl_count = 0;
 
-/* C-method freelist — recycles METHOD objects for tight loops like list.append. */
+/* C-method freelist — recycles METHOD objects for tight loops like list.append.
+ * Exported (non-static) so the asm LOAD_METHOD inline IC can access them. */
 #define METHOD_FREELIST_CAP 64
-static struct gdpy_obj *method_fl_head  = NULL;
-static int              method_fl_count = 0;
+struct gdpy_obj *gdpy_method_fl_head  = NULL;
+int              gdpy_method_fl_count = 0;
+
+/* Inline method cache for the asm LOAD_METHOD handler.
+ * Layout: [ops, name, cfunc, mname] — 4 × 8 bytes = 32 bytes.
+ * Indexed as: [0]=ops, [1]=name char*, [2]=cfunc, [3]=mname */
+void *gdpy_lm_ic[4];
 
 /* ---------- allocation ----------------------------------------------- */
 
@@ -112,10 +118,10 @@ void gdpy_obj_dealloc(struct gdpy_obj *obj)
 			gdpy_gc_object_count--;
 			obj->gc_prev = NULL;
 		}
-		if (method_fl_count < METHOD_FREELIST_CAP) {
-			obj->gc_next = method_fl_head;
-			method_fl_head = obj;
-			method_fl_count++;
+		if (gdpy_method_fl_count < METHOD_FREELIST_CAP) {
+			obj->gc_next = gdpy_method_fl_head;
+			gdpy_method_fl_head = obj;
+			gdpy_method_fl_count++;
 		} else {
 			free(obj);
 		}
@@ -1945,10 +1951,10 @@ struct gdpy_obj *gdpy_method_new(struct gdpy_obj *self, gdpy_cfunc_t cfunc,
 				 const char *name)
 {
 	struct gdpy_obj *o;
-	if (cfunc && method_fl_head) {
-		o = method_fl_head;
-		method_fl_head = o->gc_next;
-		method_fl_count--;
+	if (cfunc && gdpy_method_fl_head) {
+		o = gdpy_method_fl_head;
+		gdpy_method_fl_head = o->gc_next;
+		gdpy_method_fl_count--;
 		o->gc_prev = NULL;
 		o->gc_next = NULL;
 		o->refcount = 1;

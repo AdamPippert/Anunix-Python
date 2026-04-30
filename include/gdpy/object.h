@@ -412,6 +412,12 @@ extern struct gdpy_obj *gdpy_int_fl_head;
 extern int              gdpy_int_fl_count;
 extern struct gdpy_obj *gdpy_int_cache[262]; /* indices 0–261 → values -5..256 */
 
+/* ---------- method freelist and IC (exposed for asm LOAD_METHOD IC) --- */
+
+extern struct gdpy_obj *gdpy_method_fl_head;
+extern int              gdpy_method_fl_count;
+extern void            *gdpy_lm_ic[4]; /* [ops, name, cfunc, mname] */
+
 /* ---------- object construction --------------------------------------- */
 
 struct gdpy_obj *gdpy_int_new(int64_t value);
