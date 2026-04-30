@@ -1494,6 +1494,9 @@ SYM(gdpy_step_x86_64):
 .Lcmethod_pop_done:
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_NAME, %ecx
+	je	.Lop_load_name
 	jmp	.Ldispatch
 
 .Lcmethod_push_result:
@@ -1896,6 +1899,9 @@ SYM(gdpy_step_x86_64):
 	movl	FRAME_SP(%r12), %ecx
 	movq	%rax, FRAME_STACK(%r12,%rcx,8)
 	incl	FRAME_SP(%r12)
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_METHOD, %ecx
+	je	.Lop_load_method
 	jmp	.Ldispatch
 
 .Lload_name_cache_miss:
@@ -2276,6 +2282,9 @@ SYM(gdpy_step_x86_64):
 
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_CONST, %ecx
+	je	.Lop_load_const
 	jmp	.Ldispatch
 
 	/* IC miss: fall back to C, then update IC from result */
