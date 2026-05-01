@@ -67,6 +67,9 @@
 /* ---- Frame pool (gdpy_frame_pool / gdpy_frame_pool_size in vm.c) ------- */
 .set FRAME_POOL_CAP,   64       /* must match GDPY_FRAME_POOL_CAP in vm.h */
 
+/* ---- Call memo table size (gdpy_fn_memo in object.c) ------------------- */
+.set GDPY_FN_MEMO_SIZE, 64      /* must match GDPY_FN_MEMO_SIZE in object.h */
+
 /* ---- GDPy opcodes (ordered by expected dispatch frequency) ------------- */
 .set OP_LOAD_FAST,     0x00
 .set OP_STORE_FAST,    0x01
@@ -348,6 +351,25 @@ SYM(gdpy_step_x86_64):
 	testq	%r15, %r15
 	je	.Lbinary_add_push_normal	/* no parent → normal push */
 	movq	%rax, %r13			/* r13 = retval (callee-saved) */
+	/* Memo store: cache result before DECREF clears fastlocals.
+	 * Uses rax, rsi as temporaries; writes memo[n] = r13 if code matches IC. */
+	movq	FRAME_CODE(%r12), %rax
+	cmpq	SYM(gdpy_bc_ic_code)(%rip), %rax
+	jne	.Lbadd_ret_memo_skip
+	movq	FRAME_FASTLOCALS(%r12), %rax		/* rax = fastlocals[0] */
+	testq	%rax, %rax
+	jz	.Lbadd_ret_memo_skip
+	movq	OBJ_VAL(%rax), %rax			/* rax = n int value */
+	cmpl	$GDPY_FN_MEMO_SIZE, %eax		/* unsigned: skip if n >= 64 or negative */
+	jae	.Lbadd_ret_memo_skip
+	leaq	SYM(gdpy_fn_memo)(%rip), %rsi
+	movq	(%rsi,%rax,8), %rsi			/* rsi = existing memo[n] */
+	testq	%rsi, %rsi
+	jnz	.Lbadd_ret_memo_skip			/* already memoized: skip */
+	incl	OBJ_REFCOUNT(%r13)			/* INCREF result for memo */
+	leaq	SYM(gdpy_fn_memo)(%rip), %rsi
+	movq	%r13, (%rsi,%rax,8)			/* memo[n] = result */
+.Lbadd_ret_memo_skip:
 	movl	FRAME_NVARNAMES(%r12), %ecx	/* ecx = nvarnames (1 load vs 2) */
 	testl	%ecx, %ecx
 	jz	.Lbadd_ret_to_pool
@@ -1722,7 +1744,46 @@ SYM(gdpy_step_x86_64):
 	movq	0(%r10), %r9			/* r9 = code obj (func->code) */
 	cmpq	SYM(gdpy_bc_ic_code)(%rip), %r9
 	jne	.Lglobal_bc_ic_miss
-	/* IC hit */
+	/* IC hit: check memo before threshold (avoids frame creation for memoized values).
+	 * r15 = n-k int value; rax = n-k int obj; r11d = thresh; r13 = callable. */
+	cmpl	$GDPY_FN_MEMO_SIZE, %r15d	/* unsigned: skip if n-k >= 64 or negative */
+	jae	.Lglobal_bc_ic_thresh_check
+	leaq	SYM(gdpy_fn_memo)(%rip), %r11	/* r11 = &memo[0] */
+	movq	(%r11,%r15,8), %r11		/* r11 = memo[n-k] */
+	testq	%r11, %r11
+	jz	.Lglobal_bc_ic_thresh_check	/* NULL: miss, fall through to thresh check */
+	/* Memo hit: DECREF rax (the n-k int we allocated but don't need) */
+	subl	$1, OBJ_REFCOUNT(%rax)
+	jnz	.Lglobal_memo_hit_push
+	/* rax refcount hit 0 (was freelist alloc with rc=1): return to freelist */
+	cmpl	$INT_FREELIST_CAP, SYM(gdpy_int_fl_count)(%rip)
+	jge	.Lglobal_memo_hit_dealloc
+	movq	SYM(gdpy_int_fl_head)(%rip), %r9
+	movq	%r9, OBJ_GC_NEXT(%rax)
+	movq	%rax, SYM(gdpy_int_fl_head)(%rip)
+	incl	SYM(gdpy_int_fl_count)(%rip)
+.Lglobal_memo_hit_push:
+	incl	OBJ_REFCOUNT(%r11)		/* INCREF memo result for caller */
+	leal	-2(%ecx), %r9d
+	movq	%r11, FRAME_STACK(%r12,%r9,8)	/* stack[sp-2] = memo result */
+	leal	-1(%ecx), %r9d
+	movl	%r9d, FRAME_SP(%r12)		/* sp = orig_sp - 1 */
+	addq	$(4*INSN_SIZE), %r14		/* skip LOAD_FAST+LOAD_CONST+BINARY_SUB+CALL */
+	movq	%r14, FRAME_PC(%r12)
+	subl	$1, OBJ_REFCOUNT(%r13)		/* DECREF callable */
+	jnz	.Lglobal_bc_bypass
+	movq	%r13, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	FRAME_PC(%r12), %r14
+	jmp	.Lglobal_bc_bypass
+.Lglobal_memo_hit_dealloc:
+	movq	%r11, %r10			/* save memo result in r10 (free reg) */
+	movq	%rax, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	%r10, %r11			/* restore memo result */
+	jmp	.Lglobal_memo_hit_push
+.Lglobal_bc_ic_thresh_check:
+	movl	SYM(gdpy_bc_ic_thresh)(%rip), %r11d	/* reload thresh (r11 clobbered) */
 	testl	%r11d, %r11d
 	js	.Lglobal_bc_ic_frame_create	/* -1: no shortcut */
 	cmpq	%r11, %r15			/* n-k <= threshold? */

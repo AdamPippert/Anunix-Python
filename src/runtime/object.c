@@ -79,6 +79,13 @@ struct gdpy_obj *gdpy_bc_ic_code          = NULL;
 int32_t          gdpy_bc_ic_thresh        = 0x7FFFFFFF;
 int32_t          gdpy_bc_ic_fast_entry_off = 0;  /* byte offset into bytecode past cmp_false block */
 
+/* Call memoization table for the IC function.
+ * When gdpy_bc_ic_code is set, memo[k] caches the result of calling that
+ * function with integer arg k (for k in [0, GDPY_FN_MEMO_SIZE)).
+ * Entries are NULL until populated by badd_ret. */
+#define GDPY_FN_MEMO_SIZE 64
+struct gdpy_obj *gdpy_fn_memo[GDPY_FN_MEMO_SIZE]; /* BSS: zero-initialized */
+
 /* ---------- allocation ----------------------------------------------- */
 
 static struct gdpy_obj *obj_alloc(gdpy_type_tag_t type,
