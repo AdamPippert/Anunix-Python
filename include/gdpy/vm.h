@@ -51,6 +51,7 @@ struct gdpy_frame {
 	/* Value stack: grows upward; sp points to one past TOS */
 	struct gdpy_obj	  *stack[GDPY_MAX_STACK];
 	int		   sp;
+	int		   nvarnames;	/* cached code->nvarnames — same cache line as sp */
 
 	/* Fast locals (nlocals slots, indexed by varname index) */
 	struct gdpy_obj	  *fastlocals[GDPY_MAX_LOCALS];

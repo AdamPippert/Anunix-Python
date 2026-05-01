@@ -32,6 +32,7 @@
 .set FRAME_BUILTINS,   40       /* struct gdpy_obj *builtins */
 .set FRAME_STACK,      48       /* stack[0] at this offset */
 .set FRAME_SP,         560      /* int sp (after stack[64]*8 = 512B + 48B base) */
+.set FRAME_NVARNAMES,  564      /* int nvarnames — cached code->nvarnames, same cache line as sp */
 .set FRAME_FASTLOCALS, 568      /* fastlocals[0] */
 
 /* ---- struct gdpy_code offsets ----------------------------------------- */
@@ -347,8 +348,7 @@ SYM(gdpy_step_x86_64):
 	testq	%r15, %r15
 	je	.Lbinary_add_push_normal	/* no parent → normal push */
 	movq	%rax, %r13			/* r13 = retval (callee-saved) */
-	movq	FRAME_CODE(%r12), %rax
-	movl	CODE_NVARNAMES(%rax), %ecx	/* ecx = nvarnames */
+	movl	FRAME_NVARNAMES(%r12), %ecx	/* ecx = nvarnames (1 load vs 2) */
 	testl	%ecx, %ecx
 	jz	.Lbadd_ret_to_pool
 	xorl	%eax, %eax			/* eax = loop index */
@@ -1039,8 +1039,7 @@ SYM(gdpy_step_x86_64):
 	jz	.Lload_fast_cmp_true_simple	/* NULL fastlocal → fall back */
 	movq	$0, FRAME_FASTLOCALS(%r12,%rcx,8)	/* null slot (ownership stolen) */
 	/* Inline frame_free_fast: DECREF all remaining fastlocals. */
-	movq	FRAME_CODE(%r12), %rax
-	movl	CODE_NVARNAMES(%rax), %eax
+	movl	FRAME_NVARNAMES(%r12), %eax	/* 1 load vs 2 */
 	testl	%eax, %eax
 	jz	.Lfuse6_to_pool
 	xorl	%ecx, %ecx
@@ -1340,6 +1339,7 @@ SYM(gdpy_step_x86_64):
 
 .Lcall_init_frame:
 	movl	$0, FRAME_SP(%r14)
+	movl	%eax, FRAME_NVARNAMES(%r14)	/* eax = nvarnames from bounds check above */
 	movq	%r12, FRAME_BACK(%r14)
 	movq	%rsi, FRAME_CODE(%r14)
 	movq	CODE_BYTECODE(%rsi), %rax
@@ -1746,6 +1746,7 @@ SYM(gdpy_step_x86_64):
 	jl	.Lglobal_call_zero_extra
 .Lglobal_call_init_arg:
 	/* fastlocals[0] = n-k (ownership transfer; refcount=1 already) */
+	movl	%r10d, FRAME_NVARNAMES(%r9)	/* r10d = nvarnames from line 1738 */
 	movq	%rax, FRAME_FASTLOCALS(%r9)
 	/* Pop func+NULL from parent stack (n-k was never pushed to parent) */
 	leal	-2(%ecx), %eax

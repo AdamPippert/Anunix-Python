@@ -80,13 +80,14 @@ struct gdpy_frame *gdpy_frame_new(struct gdpy_vm *vm,
 		for (int i = 0; i < n; i++)
 			f->fastlocals[i] = NULL;
 	}
-	f->back     = vm->frame;
-	f->code     = code;
-	f->pc       = code->code;
-	f->globals  = globals;
-	f->locals   = locals;
-	f->builtins = vm->builtins;
-	f->depth    = vm->frame ? vm->frame->depth + 1 : 0;
+	f->back      = vm->frame;
+	f->code      = code;
+	f->pc        = code->code;
+	f->globals   = globals;
+	f->locals    = locals;
+	f->builtins  = vm->builtins;
+	f->depth     = vm->frame ? vm->frame->depth + 1 : 0;
+	f->nvarnames = code->nvarnames;
 	return f;
 }
 
@@ -154,13 +155,14 @@ struct gdpy_frame *gdpy_frame_new_fast(struct gdpy_vm *vm,
 	/* Zero only non-arg locals (arg slots get overwritten by caller). */
 	for (int i = code->argcount; i < code->nvarnames; i++)
 		f->fastlocals[i] = NULL;
-	f->sp       = 0;
-	f->back     = vm->frame;
-	f->code     = code;
-	f->pc       = code->code;
-	f->globals  = globals;
-	f->locals   = NULL;
-	f->builtins = vm->builtins;
+	f->sp        = 0;
+	f->nvarnames = code->nvarnames;
+	f->back      = vm->frame;
+	f->code      = code;
+	f->pc        = code->code;
+	f->globals   = globals;
+	f->locals    = NULL;
+	f->builtins  = vm->builtins;
 	return f;
 }
 
