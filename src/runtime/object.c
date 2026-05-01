@@ -71,6 +71,13 @@ uint8_t         *gdpy_module_bytecode  = NULL;
 void *gdpy_lm_ic[4];
 void *gdpy_la_ic[4]; /* LOAD_ATTR IC: [ops, name, cfunc, mname] */
 
+/* Base-case inline cache for the 6-op fusion.
+ * When the called function starts with "if arg <= threshold: return arg",
+ * we skip frame creation and return the arg directly.
+ * gdpy_bc_ic_thresh == 0x7FFFFFFF means not-yet-analyzed. */
+struct gdpy_obj *gdpy_bc_ic_code   = NULL;
+int32_t          gdpy_bc_ic_thresh = 0x7FFFFFFF;
+
 /* ---------- allocation ----------------------------------------------- */
 
 static struct gdpy_obj *obj_alloc(gdpy_type_tag_t type,

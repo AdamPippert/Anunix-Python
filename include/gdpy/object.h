@@ -418,6 +418,8 @@ extern struct gdpy_obj *gdpy_method_fl_head;
 extern int              gdpy_method_fl_count;
 extern void            *gdpy_lm_ic[4]; /* [ops, name, cfunc, mname] */
 extern void            *gdpy_la_ic[4]; /* [ops, name, cfunc, mname] — LOAD_ATTR IC */
+extern struct gdpy_obj *gdpy_bc_ic_code;   /* base-case IC: code obj checked */
+extern int32_t          gdpy_bc_ic_thresh; /* base-case IC: threshold (0x7FFFFFFF=cold) */
 
 /* ---------- object construction --------------------------------------- */
 

@@ -1714,6 +1714,20 @@ SYM(gdpy_step_x86_64):
 	movq	OBJ_VAL(%r13), %r10		/* r10 = gdpy_func* */
 	cmpl	$2, FUNC_FAST_CALL_ARGC(%r10)	/* fast-callable argc=1? */
 	jne	.Lglobal_sub_push_slow
+	/* Base-case IC: skip frame creation for arg<=K leaf functions.
+	 * thresh=0x7FFFFFFF cold; thresh=-1 analyzed/no-shortcut; thresh>=0 shortcut. */
+	movl	SYM(gdpy_bc_ic_thresh)(%rip), %r11d
+	cmpl	$0x7FFFFFFF, %r11d
+	je	.Lglobal_bc_ic_miss
+	movq	0(%r10), %r9			/* r9 = code obj (func->code) */
+	cmpq	SYM(gdpy_bc_ic_code)(%rip), %r9
+	jne	.Lglobal_bc_ic_miss
+	/* IC hit */
+	testl	%r11d, %r11d
+	js	.Lglobal_bc_ic_frame_create	/* -1: no shortcut */
+	cmpq	%r11, %r15			/* n-k <= threshold? */
+	jle	.Lglobal_bc_return		/* base case! */
+.Lglobal_bc_ic_frame_create:
 	movl	SYM(gdpy_frame_pool_size)(%rip), %r11d
 	testl	%r11d, %r11d
 	jz	.Lglobal_sub_push_slow
@@ -1784,6 +1798,68 @@ SYM(gdpy_step_x86_64):
 	addq	$(3*INSN_SIZE), %r14		/* skip LOAD_FAST+LOAD_CONST+BINARY_SUB */
 	movq	%r14, FRAME_PC(%r12)
 	jmp	.Ldispatch
+
+	/* Base-case IC: return n-k directly to parent without creating a frame. */
+.Lglobal_bc_return:
+	/* rax = n-k int obj (ownership: refcount=1); ecx = parent sp (func+NULL at sp-2, sp-1) */
+	/* Stack layout: stack[sp-2]=func, stack[sp-1]=NULL. Replace func slot with result. */
+	leal	-2(%ecx), %r9d
+	movq	%rax, FRAME_STACK(%r12,%r9,8)	/* store result at stack[sp-2] */
+	leal	-1(%ecx), %r9d
+	movl	%r9d, FRAME_SP(%r12)		/* sp = orig_sp - 1 */
+	addq	$(4*INSN_SIZE), %r14		/* skip LOAD_FAST+LOAD_CONST+BINARY_SUB+CALL */
+	movq	%r14, FRAME_PC(%r12)
+	/* DECREF callable */
+	subl	$1, OBJ_REFCOUNT(%r13)
+	jnz	.Lglobal_bc_bypass
+	movq	%r13, %rdi
+	call	SYM(gdpy_obj_dealloc)
+	movq	FRAME_PC(%r12), %r14
+.Lglobal_bc_bypass:
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_GLOBAL, %ecx
+	je	.Lop_load_global
+	cmpl	$OP_BINARY_ADD, %ecx
+	je	.Lop_binary_add
+	jmp	.Ldispatch
+
+	/* IC miss: analyze callee bytecode to fill the cache. */
+.Lglobal_bc_ic_miss:
+	movq	0(%r10), %r9			/* r9 = code obj */
+	movq	CODE_BYTECODE(%r9), %rdi	/* rdi = bytecode ptr */
+	movzbq	0(%rdi), %rsi
+	cmpl	$OP_LOAD_FAST, %esi
+	jne	.Lglobal_bc_ic_noshortcut
+	movl	1(%rdi), %esi			/* LOAD_FAST arg must be 0 */
+	testl	%esi, %esi
+	jnz	.Lglobal_bc_ic_noshortcut
+	movzbq	(2*INSN_SIZE)(%rdi), %rsi
+	cmpl	$OP_COMPARE_LE, %esi
+	je	.Lglobal_bc_ic_check4
+	cmpl	$OP_COMPARE_LT, %esi
+	jne	.Lglobal_bc_ic_noshortcut
+.Lglobal_bc_ic_check4:
+	movzbq	(3*INSN_SIZE)(%rdi), %rsi
+	cmpl	$OP_POP_JUMP_IF_FALSE, %esi
+	jne	.Lglobal_bc_ic_noshortcut
+	/* Fetch LOAD_CONST arg (the threshold constant index) */
+	movl	(INSN_SIZE+1)(%rdi), %esi
+	movq	CODE_CONSTS(%r9), %rdi
+	movq	(%rdi,%rsi,8), %rdi		/* rdi = threshold obj */
+	testq	%rdi, %rdi
+	jz	.Lglobal_bc_ic_noshortcut
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rdi)
+	jne	.Lglobal_bc_ic_noshortcut
+	movq	OBJ_VAL(%rdi), %rdi		/* rdi = threshold integer value */
+	movq	%r9, SYM(gdpy_bc_ic_code)(%rip)
+	movl	%edi, SYM(gdpy_bc_ic_thresh)(%rip)
+	cmpq	%rdi, %r15			/* n-k <= threshold? */
+	jle	.Lglobal_bc_return
+	jmp	.Lglobal_bc_ic_frame_create
+.Lglobal_bc_ic_noshortcut:
+	movq	%r9, SYM(gdpy_bc_ic_code)(%rip)
+	movl	$-1, SYM(gdpy_bc_ic_thresh)(%rip)
+	jmp	.Lglobal_bc_ic_frame_create
 
 .Lload_global_no_cache:
 .Lload_global_cache_miss:
