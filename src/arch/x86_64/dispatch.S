@@ -2100,7 +2100,98 @@ SYM(gdpy_step_x86_64):
 	/* True (X < C): continue into loop body. */
 	addq	$(3*INSN_SIZE), %r14		/* skip LOAD_CONST+COMPARE_LT+POP_JUMP */
 	movq	%r14, FRAME_PC(%r12)
-	/* Direct bypass: pattern C → LOAD_NAME (saves dispatch table lookup into loop body) */
+
+	/* Tight-loop detection: while i < N: total += i; i += 1
+	 * Fail on 2nd instruction check (jne fires for list_ops append loop).
+	 * rax=i_obj, rcx=i_val, rsi=const_N_obj, r14=loop body start.        */
+	movzbq	INSN_SIZE(%r14), %r8		/* 2nd opcode: must be LOAD_NAME(i) */
+	cmpl	$OP_LOAD_NAME, %r8d
+	jne	.Lpat_c_true_normal
+	movzbq	0(%r14), %r8			/* 1st opcode: LOAD_NAME(total) */
+	cmpl	$OP_LOAD_NAME, %r8d
+	jne	.Lpat_c_true_normal
+	movl	1(%r14), %r9d			/* r9d = total_idx */
+	movl	(INSN_SIZE+1)(%r14), %r10d	/* r10d = i_idx from Pattern A's Y */
+	movzbq	(2*INSN_SIZE)(%r14), %r8
+	cmpl	$OP_BINARY_ADD, %r8d
+	jne	.Lpat_c_true_normal
+	movzbq	(3*INSN_SIZE)(%r14), %r8
+	cmpl	$OP_STORE_NAME, %r8d
+	jne	.Lpat_c_true_normal
+	movl	(3*INSN_SIZE+1)(%r14), %r8d
+	cmpl	%r9d, %r8d			/* STORE_NAME arg == total_idx? */
+	jne	.Lpat_c_true_normal
+	movzbq	(4*INSN_SIZE)(%r14), %r8
+	cmpl	$OP_LOAD_NAME, %r8d
+	jne	.Lpat_c_true_normal
+	movl	(4*INSN_SIZE+1)(%r14), %r8d
+	cmpl	%r10d, %r8d			/* LOAD_NAME arg == i_idx? */
+	jne	.Lpat_c_true_normal
+	movzbq	(5*INSN_SIZE)(%r14), %r8
+	cmpl	$OP_LOAD_CONST, %r8d
+	jne	.Lpat_c_true_normal
+	/* Verify LOAD_CONST value == 1 (i += 1, not some other step) */
+	movl	(5*INSN_SIZE+1)(%r14), %r8d
+	movq	SYM(gdpy_module_consts)(%rip), %r11
+	movq	(%r11,%r8,8), %r11		/* const_obj */
+	testq	%r11, %r11
+	jz	.Lpat_c_true_normal
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%r11)
+	jne	.Lpat_c_true_normal
+	cmpq	$1, OBJ_VAL(%r11)
+	jne	.Lpat_c_true_normal
+	movzbq	(6*INSN_SIZE)(%r14), %r8
+	cmpl	$OP_BINARY_ADD, %r8d
+	jne	.Lpat_c_true_normal
+	movzbq	(7*INSN_SIZE)(%r14), %r8
+	cmpl	$OP_STORE_NAME, %r8d
+	jne	.Lpat_c_true_normal
+	movl	(7*INSN_SIZE+1)(%r14), %r8d
+	cmpl	%r10d, %r8d			/* STORE_NAME arg == i_idx? */
+	jne	.Lpat_c_true_normal
+	movzbq	(8*INSN_SIZE)(%r14), %r8
+	cmpl	$OP_JUMP_ABSOLUTE, %r8d
+	jne	.Lpat_c_true_normal
+	/* Verify JUMP_ABSOLUTE loops back to LOAD_NAME(i) at start of while */
+	movl	(8*INSN_SIZE+1)(%r14), %r8d	/* jump target byte offset */
+	leaq	-4*INSN_SIZE(%r14), %r11	/* pointer to LOAD_NAME(i) opcode */
+	subq	SYM(gdpy_module_bytecode)(%rip), %r11	/* byte offset of LOAD_NAME(i) */
+	cmpl	%r11d, %r8d			/* JUMP target == LOAD_NAME(i) offset? */
+	jne	.Lpat_c_true_normal
+
+	/* Pattern matched.  Verify total_obj has refcount==1. */
+	movq	FRAME_FASTLOCALS(%r12,%r9,8), %r11	/* r11 = total_obj */
+	testq	%r11, %r11
+	jz	.Lpat_c_true_normal
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%r11)
+	jne	.Lpat_c_true_normal
+	cmpl	$1, OBJ_REFCOUNT(%r11)
+	jne	.Lpat_c_true_normal
+
+	/* Execute tight loop: total += i; i++ until i >= N.
+	 * rdi=i_val, rdx=total_val, r10=N.                                    */
+	movq	OBJ_VAL(%rax), %rdi		/* rdi = initial i value */
+	movq	OBJ_VAL(%r11), %rdx		/* rdx = initial total value */
+	movq	OBJ_VAL(%rsi), %r10		/* r10 = N */
+.Ltight_loop_sum:
+	addq	%rdi, %rdx
+	incq	%rdi
+	cmpq	%rdi, %r10			/* N vs new_i */
+	jg	.Ltight_loop_sum		/* continue if N > new_i (i < N) */
+
+	/* Store results back into the int objects. */
+	movq	%rdi, OBJ_VAL(%rax)		/* i_obj->v.i = final i (= N) */
+	movq	%rdx, OBJ_VAL(%r11)		/* total_obj->v.i = final total */
+
+	/* Jump to after-loop: POP_JUMP_IF_FALSE target (loop exit address). */
+	movl	-4(%r14), %ecx			/* POP_JUMP arg = after-loop byte offset */
+	movq	SYM(gdpy_module_bytecode)(%rip), %r14
+	addq	%rcx, %r14
+	movq	%r14, FRAME_PC(%r12)
+	jmp	.Ldispatch
+
+.Lpat_c_true_normal:
+	/* Normal bypass: dispatch next opcode. */
 	movzbq	0(%r14), %rcx
 	cmpl	$OP_LOAD_NAME, %ecx
 	je	.Lop_load_name
