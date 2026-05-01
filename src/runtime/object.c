@@ -75,8 +75,9 @@ void *gdpy_la_ic[4]; /* LOAD_ATTR IC: [ops, name, cfunc, mname] */
  * When the called function starts with "if arg <= threshold: return arg",
  * we skip frame creation and return the arg directly.
  * gdpy_bc_ic_thresh == 0x7FFFFFFF means not-yet-analyzed. */
-struct gdpy_obj *gdpy_bc_ic_code   = NULL;
-int32_t          gdpy_bc_ic_thresh = 0x7FFFFFFF;
+struct gdpy_obj *gdpy_bc_ic_code          = NULL;
+int32_t          gdpy_bc_ic_thresh        = 0x7FFFFFFF;
+int32_t          gdpy_bc_ic_fast_entry_off = 0;  /* byte offset into bytecode past cmp_false block */
 
 /* ---------- allocation ----------------------------------------------- */
 

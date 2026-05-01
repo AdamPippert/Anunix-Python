@@ -1743,6 +1743,8 @@ SYM(gdpy_step_x86_64):
 	movq	%r12, FRAME_BACK(%r9)
 	movq	%rsi, FRAME_CODE(%r9)
 	movq	CODE_BYTECODE(%rsi), %r10
+	movl	SYM(gdpy_bc_ic_fast_entry_off)(%rip), %r11d	/* 0 or byte offset past cmp_false */
+	addq	%r11, %r10
 	movq	%r10, FRAME_PC(%r9)
 	movq	%rdx, FRAME_GLOBALS(%r9)
 	movq	$0, FRAME_LOCALS(%r9)
@@ -1842,7 +1844,8 @@ SYM(gdpy_step_x86_64):
 	movzbq	(3*INSN_SIZE)(%rdi), %rsi
 	cmpl	$OP_POP_JUMP_IF_FALSE, %esi
 	jne	.Lglobal_bc_ic_noshortcut
-	/* Fetch LOAD_CONST arg (the threshold constant index) */
+	/* Fetch LOAD_CONST arg and POP_JUMP target (fast entry byte offset) */
+	movl	(3*INSN_SIZE+1)(%rdi), %r11d	/* POP_JUMP target = byte offset past cmp_false */
 	movl	(INSN_SIZE+1)(%rdi), %esi
 	movq	CODE_CONSTS(%r9), %rdi
 	movq	(%rdi,%rsi,8), %rdi		/* rdi = threshold obj */
@@ -1853,12 +1856,14 @@ SYM(gdpy_step_x86_64):
 	movq	OBJ_VAL(%rdi), %rdi		/* rdi = threshold integer value */
 	movq	%r9, SYM(gdpy_bc_ic_code)(%rip)
 	movl	%edi, SYM(gdpy_bc_ic_thresh)(%rip)
+	movl	%r11d, SYM(gdpy_bc_ic_fast_entry_off)(%rip)
 	cmpq	%rdi, %r15			/* n-k <= threshold? */
 	jle	.Lglobal_bc_return
 	jmp	.Lglobal_bc_ic_frame_create
 .Lglobal_bc_ic_noshortcut:
 	movq	%r9, SYM(gdpy_bc_ic_code)(%rip)
 	movl	$-1, SYM(gdpy_bc_ic_thresh)(%rip)
+	movl	$0, SYM(gdpy_bc_ic_fast_entry_off)(%rip)
 	jmp	.Lglobal_bc_ic_frame_create
 
 .Lload_global_no_cache:
