@@ -2584,6 +2584,88 @@ SYM(gdpy_step_x86_64):
 	testq	%r9, %r9
 	jz	.Lload_attr_c_call
 
+	/* Super-fusion: PUSH_NULL+LOAD_CONST k+LOAD_NAME j+BINARY_SUB+CALL(1)+POP_TOP
+	 * → inline method(k-j) without method obj allocation.
+	 * r13 = self (list), r9 = cfunc, r14 → LOAD_ATTR, rcx = sp-1.        */
+	movzbq	INSN_SIZE(%r14), %rax
+	cmpl	$OP_PUSH_NULL, %eax
+	jne	.Lload_attr_method_alloc
+	movzbq	(2*INSN_SIZE)(%r14), %rax
+	cmpl	$OP_LOAD_CONST, %eax
+	jne	.Lload_attr_method_alloc
+	movzbq	(3*INSN_SIZE)(%r14), %rax
+	cmpl	$OP_LOAD_NAME, %eax
+	jne	.Lload_attr_method_alloc
+	movzbq	(4*INSN_SIZE)(%r14), %rax
+	cmpl	$OP_BINARY_SUB, %eax
+	jne	.Lload_attr_method_alloc
+	movzbq	(5*INSN_SIZE)(%r14), %rax
+	cmpl	$OP_CALL, %eax
+	jne	.Lload_attr_method_alloc
+	movl	(5*INSN_SIZE+1)(%r14), %eax
+	cmpl	$1, %eax
+	jne	.Lload_attr_method_alloc
+	movzbq	(6*INSN_SIZE)(%r14), %rax
+	cmpl	$OP_POP_TOP, %eax
+	jne	.Lload_attr_method_alloc
+
+	/* Pattern matched.  Check list capacity. */
+	movq	OBJ_VAL+8(%r13), %rdx		/* rdx = list.len */
+	cmpq	OBJ_VAL+16(%r13), %rdx		/* len >= cap? */
+	jge	.Lload_attr_method_alloc	/* realloc needed */
+
+	/* Load const k. */
+	movl	(2*INSN_SIZE+1)(%r14), %eax
+	movq	SYM(gdpy_module_consts)(%rip), %r10
+	movq	(%r10,%rax,8), %r10		/* r10 = consts[k] */
+	testq	%r10, %r10
+	jz	.Lload_attr_method_alloc
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%r10)
+	jne	.Lload_attr_method_alloc
+	movq	OBJ_VAL(%r10), %r15		/* r15 = const_k value */
+
+	/* Load name j. */
+	movl	(3*INSN_SIZE+1)(%r14), %eax
+	movq	FRAME_FASTLOCALS(%r12,%rax,8), %rsi	/* rsi = name_j obj */
+	testq	%rsi, %rsi
+	jz	.Lload_attr_method_alloc
+	cmpl	$GDPY_T_INT, OBJ_TYPE(%rsi)
+	jne	.Lload_attr_method_alloc
+	subq	OBJ_VAL(%rsi), %r15		/* r15 = k - j */
+
+	/* Allocate result INT from freelist. */
+	movq	SYM(gdpy_int_fl_head)(%rip), %rax
+	testq	%rax, %rax
+	jz	.Lload_attr_method_alloc
+	movq	OBJ_GC_NEXT(%rax), %rsi
+	movq	%rsi, SYM(gdpy_int_fl_head)(%rip)
+	decl	SYM(gdpy_int_fl_count)(%rip)
+	movl	$1, OBJ_REFCOUNT(%rax)
+	movq	%r15, OBJ_VAL(%rax)		/* result->v.i = k - j */
+
+	/* Append: items[len] = result; list.len++ */
+	movq	OBJ_VAL(%r13), %r10		/* r10 = list.items */
+	movq	%rax, (%r10,%rdx,8)		/* items[len] = result */
+	incq	%rdx
+	movq	%rdx, OBJ_VAL+8(%r13)		/* list.len++ */
+
+	/* Release stack ref to list obj (INCREFd by LOAD_NAME); pop TOS. */
+	subl	$1, OBJ_REFCOUNT(%r13)
+	jnz	.Lload_attr_sf_done
+	movq	%r13, %rdi
+	call	SYM(gdpy_obj_dealloc)
+.Lload_attr_sf_done:
+	movl	FRAME_SP(%r12), %ecx
+	decl	%ecx
+	movl	%ecx, FRAME_SP(%r12)
+	addq	$(7*INSN_SIZE), %r14		/* skip 7 ops */
+	movq	%r14, FRAME_PC(%r12)
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_NAME, %ecx
+	je	.Lop_load_name
+	jmp	.Ldispatch
+
+.Lload_attr_method_alloc:
 	movq	SYM(gdpy_method_fl_head)(%rip), %rsi
 	testq	%rsi, %rsi
 	jz	.Lload_attr_c_call
