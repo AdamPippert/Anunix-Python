@@ -1214,6 +1214,9 @@ SYM(gdpy_step_x86_64):
 	incl	FRAME_SP(%r12)
 	addq	$(3*INSN_SIZE), %r14		/* skip LOAD_NAME + BINARY_SUB */
 	movq	%r14, FRAME_PC(%r12)
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_CALL, %ecx
+	je	.Lop_call
 	jmp	.Ldispatch
 
 .Lload_const_push:
@@ -1271,6 +1274,9 @@ SYM(gdpy_step_x86_64):
 	incl	FRAME_SP(%r12)
 	addq	$INSN_SIZE, %r14
 	movq	%r14, FRAME_PC(%r12)
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_CONST, %ecx
+	je	.Lop_load_const
 	jmp	.Ldispatch
 
 /* ==================================================================
@@ -2116,6 +2122,8 @@ SYM(gdpy_step_x86_64):
 	movzbq	0(%r14), %rcx
 	cmpl	$OP_LOAD_METHOD, %ecx
 	je	.Lop_load_method
+	cmpl	$OP_LOAD_ATTR, %ecx
+	je	.Lop_load_attr
 	jmp	.Ldispatch
 
 .Lload_name_cache_miss:
