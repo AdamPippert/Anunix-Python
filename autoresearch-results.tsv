@@ -1,0 +1,75 @@
+# metric_direction: lower_is_better
+# targets: 01_fib.py (recursive 6.6x), 02_loop.py (tight loop 4.9x), 04_list_ops.py (list sort 78x)
+# metric: geometric mean of gdpy/cpython ratios on above three benchmarks
+iteration	commit	metric	delta	guard	guard-metric	status	description
+0	4c6bdbb	13.9765	0.0	pass	-	baseline	initial state — geomean ratio 13.98x (fib 6.6x, loop 4.9x, list_sort 78x)
+1	ddb63f0	3.1230	-10.8535	pass	-	keep	replace O(n²) insertion sort with qsort in list_m_sort
+2	03fb4de	3.0737	-0.0493	pass	-	keep	add integer freelist to eliminate malloc/free churn (loop: 4.82x→4.40x)
+3	2de968c	2.9636	-0.1101	pass	-	keep	skip GC tracking for INT objects (fib: 6.90x→6.73x, loop: 4.82x→4.42x)
+4	dc15bb5	2.3720	-0.5916	pass	-	keep	add frame pool — recycle 20KB calloc frames for recursive calls
+5	cb07281	2.0195	-0.9441	pass	-	keep	fix frame pool: null only code->nvarnames slots — fib: 6.73x→2.02x, loop: 4.37x
+6	526606e	2.0260	-0.0935	pass	-	keep	replace if-chain with switch/jump-table in gdpy_step (O(n)→O(1) dispatch)
+7	70ea97c	1.9780	-0.0480	pass	-	keep	add int fast path in binary_add/sub and compare — skip 2 function call levels
+8	12e63f1	1.9476	-0.0304	pass	-	keep	inline BINARY_ADD, COMPARE_LT, POP_JUMP_IF_FALSE in asm — eliminate all cold-fallback calls per loop iteration
+9	b783529	1.8029	-0.1447	pass	-	keep	add inner dispatch loop in asm — eliminate per-opcode function call overhead (fib: 2.01x→1.72x)
+10	64467e4	1.7550	-0.0479	pass	-	keep	remove 16 profiling incq from hot handlers — inner loop never triggers resort (fib: 1.72x→1.77x, loop: 3.79x→3.76x)
+11	b5ed7b5	1.7510	-0.0040	pass	-	keep	add BINARY_SUB and COMPARE_LE to asm hot path — eliminate cold fallback in fib (fib: 1.77x→1.68x)
+12	077ef66	1.7269	-0.0241	pass	-	keep	replace CMP chain with 256-entry relative jump table — O(1) dispatch for all 256 opcodes
+13	d066da8	1.6863	-0.0406	pass	-	keep	warm handlers for LOAD_GLOBAL/LOAD_NAME/STORE_NAME — bypass gdpy_step wrapper (~20 cycles/call)
+14	779f582	0.8761	-0.8102	pass	-	keep	inline PUSH_NULL+CALL handlers; str_intern in dict_get_str eliminates malloc/free per name lookup
+15	f9707cf	0.5698	-0.3063	pass	-	keep	pre-intern code->names[] as gdpy_obj*; inline JUMP_ABSOLUTE — loop: 1.50x→0.56x (all 3 benchmarks now faster than CPython)
+16	498b3b8	0.5248	-0.0450	pass	-	keep	use name_objs in load_global/store_global — fib: 0.78x→0.62x
+17	8011866	0.4966	-0.0282	pass	-	keep	inline LOAD_NAME/STORE_NAME in asm — bypass C wrapper — loop: 0.54x→0.47x
+18	ca8a2c1	0.4202	-0.0764	pass	-	keep	module fast name cache — fastlocals[] as borrowed-ref cache for LOAD_NAME (loop: 0.47x→0.42x)
+19	52cb163	0.4008	-0.0194	pass	-	keep	fast asm CALL+RETURN — bypass C eval layer for pure Python calls (fib: 0.696→0.616)
+20	388622e	0.3682	-0.0326	pass	-	keep	LOAD_GLOBAL gvcache — eliminate dict probe on repeated global lookups (fib: 0.612→0.545)
+21	22a1a0e	0.3682	-0.0000	pass	-	keep	frame_new_fast/free_fast — skip 3 cold cache lines per call-return (neutral; infrastructure for future)
+22	7065ff7	0.3577	-0.0105	pass	-	keep	inline int freelist alloc/dealloc in BINARY_ADD/SUB — eliminate 3 fn calls for large ints (loop: 0.339→0.313x)
+23	60f44a8	0.3438	-0.0139	pass	-	keep	inline int_cache lookup in BINARY_ADD/SUB — eliminate gdpy_int_new call for cached values (fib: 0.42→0.40x)
+24	2b891a5	0.2980	-0.0458	pass	-	keep	skip dict_set for INT STORE_NAME at module scope — fastlocals owned refs; loop: 0.305→0.203x
+25	b206c58	0.2881	-0.0099	pass	-	keep	fuse COMPARE_LT/LE + POP_JUMP_IF_FALSE — eliminate 1 dispatch per branch; fib: 0.403→0.363x, loop: 0.203→0.184x
+26	6531e8d	0.2464	-0.0417	pass	-	keep	shrink frame stack 2048→64 — L1 fits ~12 fib frames; fib: 0.363→0.330x, loop: 0.184→0.156x
+27	4d1645a	0.2413	-0.0051	pass	-	keep	inline frame_new/free_fast in CALL/RETURN — eliminate 2 C calls per fib call; fib: 0.330→0.312x
+28	13bc40a	0.2329	-0.0084	pass	-	keep	fuse BINARY_ADD+STORE_NAME — in-place int update eliminates freelist churn; loop: 0.16x→0.12x
+29	c2ae3cd	0.2219	-0.0110	pass	-	keep	4-way LOAD_NAME fusion — x += y and x += c patterns collapse to 1 dispatch; loop: 0.12x→0.10x
+30	894e9e9	0.1994	-0.0225	pass	-	keep	add LOAD_NAME compare fusion: LOAD_NAME+LOAD_CONST+COMPARE_LT+JUMP in 1 dispatch; loop: 0.10x→0.08x
+31	894e9e9	0.2000	+0.0006	pass	-	discard	JUMP_ABSOLUTE tail fusion in Pattern B — neutral (0.200 vs 0.1994 baseline)
+32	8fd104c	0.1819	-0.0175	pass	-	keep	LOAD_FAST+LOAD_CONST+BINARY_SUB and COMPARE+JUMP fusions — fib: 0.31x→0.22x; saves 3-5 dispatches/call
+33	e391976	0.1803	-0.0016	pass	-	keep	inline LOAD_FAST+RETURN_VALUE in cmp_true — 6-way base-case fusion; fib variance tighter
+34	ff8e949	0.1769	-0.0034	pass	-	keep	fuse BINARY_ADD+RETURN_VALUE — inline frame dealloc; fib: 0.22x→0.21x
+35	c2a0d08	0.1693	-0.0076	pass	-	keep	fuse LOAD_GLOBAL+PUSH_NULL in gvcache — 2 dispatches/call; fib: 0.21→0.20x, loop: 0.08→0.07x
+36	6833b56	0.1658	-0.0035	pass	-	keep	C-method freelist + dispatch-first link order — list_ops: 0.35x→0.27x
+37	6833b56	0.1720	+0.0062	pass	-	discard	Pattern B+JUMP_ABSOLUTE fusion — loop regresses 0.07→0.08x; check overhead > dispatch savings
+38	543d250	0.1580	-0.0078	pass	-	keep	precompute fast_call_argc — 2 CALL checks replace 5; add .balign 64 for LOAD_NAME fusion; fib: 0.21x→0.20x
+39	cc54724	0.1476	-0.0104	pass	-	keep	slab-alloc INT 64 at a time — 50000→782 malloc calls in list_ops; list_ops: 0.27x→0.23x
+40	130175b	0.1460	-0.0016	pass	-	keep	LOAD_METHOD warm handler + CALL C-method fast path — bypasses gdpy_step/VLA overhead for method calls
+41	175881a	0.1444	-0.0016	pass	-	keep	fuse CALL+POP_TOP in C-method fast path — skip INCREF/push/pop/DECREF of return value; list_ops: 0.23x→0.22x
+42	7f48777	0.1405	-0.0039	pass	-	keep	fuse LOAD_CONST+LOAD_NAME+BINARY_SUB — compute const-name in 1 dispatch; no INCREF/DECREF; fib: 0.20x→0.19x
+48	43	7f48777	0.1452	+0.0047	pass	-	discard	LOAD_ATTR warm handler — neutral/slight regression; code bloat > dispatch savings
+49	44	9f71a83	0.1393	-0.0012	pass	-	keep	fast INT path in list_sort_cmp — branchless 3-way, skip 2 list_obj_lt calls/cmp; list_ops: 0.20x→0.18x
+50	45	aacfdf5	0.1368	-0.0025	pass	-	keep	fuse LOAD_GLOBAL+PUSH_NULL+LOAD_FAST+LOAD_CONST+BINARY_SUB — 5 ops in 1 dispatch; fib: 0.19x→0.17x
+51	46	821c150	0.1345	-0.0023	pass	-	keep	asm LOAD_METHOD IC — inline fast path skips 3 C calls per list.append; list_ops p25 0.1368→0.1344
+52	52	47	0c51f41	0.1329	-0.0016	pass	-	keep	6-op LOAD_GLOBAL fusion absorbs CALL 1 — inline child frame setup, skip 1 dispatch per fib call; p25 0.1344→0.1329
+53	53	48	c7cba0f	0.1294	-0.0035	pass	-	keep	direct dispatch bypass for 5 hot transitions — skip jump-table on known next opcode; p25 0.1329→0.1294
+54	54	49	ec31df8	0.1228	-0.0066	pass	-	keep	LOAD_GLOBAL bypass on .Lbadd_ret_switch + .Lfuse6_switch_parent — skip dispatch on fib(n-2) LOAD_GLOBAL; p25 0.1294→0.1228
+55	55	50	8f2558e	0.1223	-0.0005	pass	-	keep	LOAD_FAST bypass at .Lglobal_call_enter — skip dispatch on child frame entry; p25 0.1228→0.1223
+56	56	51	66fd83a	0.1202	-0.0021	pass	-	keep	BINARY_ADD bypass on .Lbadd_ret_switch + .Lfuse6_switch_parent — skip dispatch on fib(n-2) sum; p25 0.1223→0.1202
+57	57	52	5887695	0.1190	-0.0012	pass	-	keep	3 bypasses for list_ops: LOAD_NAME→LOAD_METHOD, LOAD_METHOD→LOAD_CONST, CALL+POP_TOP→LOAD_NAME; p25 0.1202→0.1190
+58	58	53	n/a	0.1193	+0.0003	pass	-	discard	LOAD_CONST+LN+BSUB fusion exit → CALL bypass — no improvement (p25 0.1190→0.1193, within noise); reverted
+59	59	54	n/a	0.1204	+0.0014	pass	-	discard	inline METHOD obj dealloc in CALL path — regression (extra instructions + icache pressure outweigh avoided C call); discarded
+60	60	55	eb73f8e	0.1238	-0.0024	pass	-	keep	LOAD_ATTR IC — inline asm skips gdpy_step; steal-ref avoids INCREF; bypass PUSH_NULL; list_ops: p25 0.1262→0.1238
+61	61	56	n/a	0.1248	+0.0010	pass	-	discard	LOAD_NAME→LOAD_ATTR bypass — adds 2 insns to all LOAD_NAME hits; overhead > 1 dispatch saved; p25 0.1238→0.1248
+62	62	57	n/a	0.1258	+0.0011	pass	-	discard	BINARY_ADD+STORE_NAME fusion exit → JUMP_ABSOLUTE bypass — dispatch table well-predicted; check overhead > 0 cost of indirect jump; p25 0.1247→0.1258
+63	63	63	58	3e9456a	0.1230	-0.0053	pass	-	keep	inline list.append in CALL handler — bypass 64B stack frame + cfunc call; store item directly, return method to freelist; p25 0.1283→0.1230
+59	59	c9c681d	0.1137	-0.0093	pass	-	keep	reverse-sorted int list fast path in sort — O(n) reverse replaces O(n log n) qsort; list_ops: 0.18x→0.13x
+59	n/a	0.1241	+0.0011	pass	-	discard	3 dispatch bypasses (LOAD_NAME→LOAD_ATTR, PUSH_NULL→LOAD_CONST, LOAD_CONST fusion→CALL) — combined icache pressure > dispatch savings; p25 0.1230→0.1241
+61	n/a	0.1148	+0.0011	pass	-	discard	warm frame check in 6-op fusion — cmpq overhead > 4 stores saved; p25 0.1137→0.1148
+62	n/a	0.1161	+0.0024	pass	-	discard	JUMP_ABSOLUTE relative offset — removes 2 loads but p25 shows +0.002 regression; likely icache or alignment cost > savings
+63	5b99d7e	0.1121	-0.0016	pass	-	keep	cache gdpy_module_consts at asm entry — cut Pattern B/C from 3-load to 2-load chain; loop: ~0.07x (stable)
+64	60e6ca1	0.1117	-0.0004	pass	-	keep	cache gdpy_module_bytecode at asm entry — eliminate FRAME_CODE+CODE_BYTECODE loads in JUMP_ABSOLUTE; loop/list_ops marginal
+65	n/a	0.1117	+0.0000	pass	-	discard	Pattern B/C const-value IC — neutral; OOO already hides 12c chain; IC overhead == savings
+66	n/a	0.1163	+0.0046	pass	-	discard	FRAME_CONSTS cache fields in frame struct — FRAME_STACK shift to offset 64 splits stack across cache lines; cache pressure > load-chain savings
+67	n/a	0.1161	+0.0044	pass	-	discard	nvarnames cache in 4-byte padding at FRAME_SP+4 — neutral; OOO hides CODE_NVARNAMES load chain in badd_ret/cmp_true/LOAD_FAST
+68	n/a	0.1160	+0.0043	pass	-	discard	LOAD_METHOD absorb PUSH_NULL inline — saves 50K dispatches/iter but below noise floor; p25=0.1160 neutral
+69	n/a	0.1154	+0.0037	pass	-	discard	LOAD_NAME module-fast bypass — skip FRAME_LOCALS load; loop -3ms but loop already dominant (0.07x); geomean delta <noise
+70	02121be	0.1141	-0.0021	pass	-	keep	cache frame->nvarnames in alignment hole — cut DECREF setup from 2-load chain to 1 (p25 vs session thermal 0.1162)

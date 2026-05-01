@@ -1758,12 +1758,21 @@ SYM(gdpy_step_x86_64):
 	movq	%r9, VM_FRAME(%rbx)
 	/* DECREF callable (was incref'd when pushed to parent stack) */
 	subl	$1, OBJ_REFCOUNT(%r13)
-	jnz	.Lglobal_call_enter
+	jnz	.Lglobal_call_enter_fast
 	movq	%r13, %rdi
 	call	SYM(gdpy_obj_dealloc)
 .Lglobal_call_enter:
-	movq	VM_FRAME(%rbx), %r12		/* reload child (safe: dealloc can't touch vm->frame) */
+	/* Cold: r9 may be clobbered by dealloc — reload from VM. */
+	movq	VM_FRAME(%rbx), %r12
 	movq	FRAME_PC(%r12), %r14
+	movzbq	0(%r14), %rcx
+	cmpl	$OP_LOAD_FAST, %ecx
+	je	.Lop_load_fast
+	jmp	.Ldispatch
+.Lglobal_call_enter_fast:
+	/* Hot: r9 still holds child frame (no dealloc ran) — skip 2-load chain. */
+	movq	%r9, %r12
+	movq	FRAME_PC(%r9), %r14
 	movzbq	0(%r14), %rcx
 	cmpl	$OP_LOAD_FAST, %ecx
 	je	.Lop_load_fast
