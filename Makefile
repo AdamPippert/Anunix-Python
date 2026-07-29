@@ -166,10 +166,12 @@ clean:
 
 test: all
 	@echo "--- running GDPy test suite (ARCH=$(ARCH)) ---"
-	@for f in tests/*.py; do \
+	@fail=0; \
+	for f in tests/*.py; do \
 		echo -n "  $$f ... "; \
-		$(BIN) $$f && echo OK || echo FAIL; \
-	done
+		if $(BIN) $$f; then echo OK; else echo FAIL; fail=1; fi; \
+	done; \
+	exit $$fail
 
 # ---------- dependency tracking ------------------------------------------ #
 # Simple auto-deps via clang -MMD.  Requires make 3.81+.

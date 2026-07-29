@@ -100,6 +100,48 @@ static void patch_jump(struct gdpy_compiler *c, size_t patch_pos,
 	c->bytecode[patch_pos + 4] = (uint8_t)((addr >> 24) & 0xFF);
 }
 
+/* ---------- loop context stack (break/continue) ------------------------ */
+
+static void loop_push(struct gdpy_compiler *c, size_t continue_target,
+		      bool is_for_loop)
+{
+	if (c->loop_stack_len + 1 > c->loop_stack_cap) {
+		c->loop_stack_cap = c->loop_stack_cap ? c->loop_stack_cap * 2 : 8;
+		c->loop_stack = realloc(c->loop_stack,
+		    (size_t)c->loop_stack_cap * sizeof(*c->loop_stack));
+	}
+	struct gdpy_loop_ctx *lc = &c->loop_stack[c->loop_stack_len++];
+	lc->continue_target   = continue_target;
+	lc->break_patches     = NULL;
+	lc->nbreak_patches    = 0;
+	lc->break_patches_cap = 0;
+	lc->is_for_loop       = is_for_loop;
+}
+
+static void loop_add_break(struct gdpy_compiler *c, size_t patch_pos)
+{
+	struct gdpy_loop_ctx *lc = &c->loop_stack[c->loop_stack_len - 1];
+	if (lc->nbreak_patches + 1 > lc->break_patches_cap) {
+		lc->break_patches_cap = lc->break_patches_cap
+		    ? lc->break_patches_cap * 2 : 4;
+		lc->break_patches = realloc(lc->break_patches,
+		    (size_t)lc->break_patches_cap * sizeof(*lc->break_patches));
+	}
+	lc->break_patches[lc->nbreak_patches++] = patch_pos;
+}
+
+/* Pop the innermost loop context and patch every `break` in it to jump
+ * to break_target (the first instruction after the whole loop statement,
+ * including any while/for `else` clause). */
+static void loop_pop_and_patch(struct gdpy_compiler *c, size_t break_target)
+{
+	struct gdpy_loop_ctx *lc = &c->loop_stack[c->loop_stack_len - 1];
+	for (int i = 0; i < lc->nbreak_patches; i++)
+		patch_jump(c, lc->break_patches[i], break_target);
+	free(lc->break_patches);
+	c->loop_stack_len--;
+}
+
 /* ---------- pool management ------------------------------------------ */
 
 static int add_const(struct gdpy_compiler *c, struct gdpy_obj *val)
@@ -640,14 +682,34 @@ static int compile_node(struct gdpy_compiler *c, struct ast_node *node)
 	case AST_PASS:
 		return GDPY_OK;
 
-	case AST_BREAK:
-		/* TODO: jump to end of loop block */
-		emit(c, GDPY_OP_JUMP_ABSOLUTE, 0xDEADBEEF);
+	case AST_BREAK: {
+		if (c->loop_stack_len == 0) {
+			snprintf(c->errmsg, sizeof(c->errmsg),
+			    "'break' outside loop");
+			return GDPY_ERR_SYNTAX;
+		}
+		struct gdpy_loop_ctx *lc = &c->loop_stack[c->loop_stack_len - 1];
+		if (lc->is_for_loop)
+			/* FOR_ITER leaves its iterator on TOS across the loop
+			 * and only pops it on the exhaustion path; break must
+			 * drop it explicitly to keep the stack balanced. */
+			emit(c, GDPY_OP_POP_TOP, 0);
+		size_t pos = emit(c, GDPY_OP_JUMP_ABSOLUTE, 0);
+		loop_add_break(c, pos);
 		return GDPY_OK;
+	}
 
-	case AST_CONTINUE:
-		emit(c, GDPY_OP_JUMP_ABSOLUTE, 0xDEADBEEF);
+	case AST_CONTINUE: {
+		if (c->loop_stack_len == 0) {
+			snprintf(c->errmsg, sizeof(c->errmsg),
+			    "'continue' not properly in loop");
+			return GDPY_ERR_SYNTAX;
+		}
+		size_t target =
+		    c->loop_stack[c->loop_stack_len - 1].continue_target;
+		emit(c, GDPY_OP_JUMP_ABSOLUTE, (uint32_t)target);
 		return GDPY_OK;
+	}
 
 	/* ---- Expression statement ---- */
 	case AST_EXPR_STMT:
@@ -847,6 +909,7 @@ static int compile_node(struct gdpy_compiler *c, struct ast_node *node)
 	/* ---- While statement ---- */
 	case AST_WHILE: {
 		size_t loop_start = c->bc_len;
+		loop_push(c, loop_start, false);	/* continue re-evaluates cond */
 		int r = compile_node(c, node->children[0]);	/* cond */
 		if (r != GDPY_OK) return r;
 		size_t jend = emit(c, GDPY_OP_POP_JUMP_IF_FALSE, 0);
@@ -854,11 +917,12 @@ static int compile_node(struct gdpy_compiler *c, struct ast_node *node)
 		if (r != GDPY_OK) return r;
 		emit(c, GDPY_OP_JUMP_ABSOLUTE, (uint32_t)loop_start);
 		patch_jump(c, jend, c->bc_len);
-		/* else clause */
+		/* else clause (skipped by `break`, run on normal exit) */
 		if (node->nchildren > 2) {
 			r = compile_node(c, node->children[2]);
 			if (r != GDPY_OK) return r;
 		}
+		loop_pop_and_patch(c, c->bc_len);
 		return GDPY_OK;
 	}
 
@@ -869,6 +933,7 @@ static int compile_node(struct gdpy_compiler *c, struct ast_node *node)
 		if (r != GDPY_OK) return r;
 		emit(c, GDPY_OP_GET_ITER, 0);
 		size_t loop_start = c->bc_len;
+		loop_push(c, loop_start, true);	/* continue re-invokes FOR_ITER */
 		size_t for_iter_pos = emit(c, GDPY_OP_FOR_ITER, 0);
 		/* Store into target */
 		r = compile_store_target(c, node->children[0]);
@@ -878,11 +943,12 @@ static int compile_node(struct gdpy_compiler *c, struct ast_node *node)
 		if (r != GDPY_OK) return r;
 		emit(c, GDPY_OP_JUMP_ABSOLUTE, (uint32_t)loop_start);
 		patch_jump(c, for_iter_pos, c->bc_len);
-		/* else clause */
+		/* else clause (skipped by `break`, run on normal exit) */
 		if (node->nchildren > 3) {
 			r = compile_node(c, node->children[3]);
 			if (r != GDPY_OK) return r;
 		}
+		loop_pop_and_patch(c, c->bc_len);
 		return GDPY_OK;
 	}
 

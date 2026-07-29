@@ -1,11 +1,12 @@
 /*
  * common.h — GDPy shared types, macros, and ABI constants.
  *
- * GDPy (Gradient Descent Python) implements CPython 3.12-compatible
- * semantics using a gradient-descent execution model: every opcode
- * is a discrete gradient step; the dispatch table is the gradient
- * direction selector; adaptive reordering of the if-chain is the
- * descent itself.
+ * GDPy (Gradient Descent Python) implements a subset of Python 3
+ * semantics (not full CPython 3.12 compatibility) using a
+ * gradient-descent execution model: every opcode is a discrete
+ * gradient step; the dispatch table is the gradient direction
+ * selector; adaptive reordering of the if-chain is the descent
+ * itself.
  *
  * Targets: x86_64, AArch64, RISC-V (RV64IMFD), Heteris (RV64IM+AI).
  */

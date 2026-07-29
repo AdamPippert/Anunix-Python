@@ -6,7 +6,8 @@
  *   gdpy -c 'code'        execute a one-liner
  *   gdpy                  start the interactive REPL
  *
- * The interpreter runs a standard CPython-3.12-compatible eval loop:
+ * The interpreter runs a bytecode eval loop over a Python subset (not
+ * full CPython 3.12 compatibility — see include/gdpy/common.h):
  *   1. Compile source to GDPy bytecode (frontend/compiler.c)
  *   2. Create a VM and main frame (runtime/vm.c)
  *   3. Execute with the gradient-descent eval loop (runtime/gradient.c)

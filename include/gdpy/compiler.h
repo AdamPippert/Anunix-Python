@@ -214,6 +214,18 @@ struct ast_node	 *gdpy_parse_module(struct gdpy_parser *p);
  * Compiler  (AST → gdpy_code)
  * ==================================================================== */
 
+/* One entry per lexically enclosing loop (while/for), pushed on entry
+ * and popped once the loop's break targets are known. */
+struct gdpy_loop_ctx {
+	size_t	 continue_target;	/* absolute bc pos `continue` jumps to */
+	size_t	*break_patches;		/* bc positions needing the break target */
+	int	 nbreak_patches;
+	int	 break_patches_cap;
+	bool	 is_for_loop;		/* true: TOS holds a live iterator that
+					 * `break` must POP_TOP before jumping,
+					 * matching FOR_ITER's own exhaustion path */
+};
+
 struct gdpy_compiler {
 	struct gdpy_code	*code;		/* code object being built */
 	struct gdpy_compiler	*parent;	/* enclosing scope (for closures) */
@@ -247,6 +259,11 @@ struct gdpy_compiler {
 	int			  depth;	/* nesting depth */
 	bool			  is_class;	/* class body: use STORE/LOAD_NAME */
 	char			  errmsg[512];
+
+	/* Loop context stack for break/continue target patching */
+	struct gdpy_loop_ctx	 *loop_stack;
+	int			  loop_stack_len;
+	int			  loop_stack_cap;
 };
 
 struct gdpy_code *gdpy_compile(struct ast_node *module_ast,
